@@ -1,7 +1,7 @@
 # PDF Search — developer notes
 
 PDF Search is a single-file native macOS app (SwiftUI + PDFKit + the SQLite that ships with macOS).
-It has no dependencies, no Xcode project and no package manager.
+It has no Xcode project and no package manager. Its one outside piece is Mozilla's Readability.js (`Readability/`, Apache 2.0, used unchanged), copied into the app's Resources by `build.sh` for Add Web Page.
 
 ## Files
 
@@ -11,6 +11,7 @@ It has no dependencies, no Xcode project and no package manager.
 - `build.sh`: compiles into `/Applications/PDF Search.app` (or `~/Applications` if `/Applications` isn't writable). Quits a running copy first, then runs `PDFSearch --selftest` (exercises the BibTeX parser, key rule, writer and link encoding, and parses your real `library.bib`).
 - `Build PDF Search.command`: double-clickable wrapper. Checks for the developer tools, logs to `build.log`, opens the app.
 - `test-pdfs/`: three tiny PDFs for checking search and highlighting.
+- `Readability/`: Mozilla Readability 0.6.0 (`Readability.js`, `LICENSE.md`). `build.sh` copies `Readability.js` into `Contents/Resources`.
 - `tools/`: one-time Zotero import (`import_zotero.py`) and the shared key/BibTeX helpers (`bibtools.py`).
 
 ## Building
@@ -204,6 +205,7 @@ Everything is in `PDFSearch.swift`, in these sections (search for `// MARK:`):
 21. **Covers:** `Thumbnails.cover` tries each ISBN at Open Library, then Google Books, then a title and author search. Every @book uses it unless its first page is a cover photo. `Thumb` loads with `.task(id:)`, not `.onChange`: an onChange closure sees the old values, so a book's details arriving after the row was drawn were missed.
 22. **Recently Added** (sentinel scope `Library.addedScope`): the `added(path, time)` table. It's separate because `store` replaces a file's row on every re-read. Index version 3 seeds it from file creation dates; new files get the time they arrive.
 23. **Obsidian links** use `obsidian://open?vault=<folder name>&file=<path in vault>`; `open?path=` starts Obsidian but doesn't reliably go to the note.
+24. **Web pages (Add Web Page…, ⌘L, 2.12):** the Add card with `web: true`. Pasting an address (or Look Up) runs `AddPaperModel.capture` → `WebCapture.capture`: an invisible off-screen `NSWindow` holds a `WKWebView` (non-persistent data store, Safari-like user agent) that loads the page; then `Readability.js` and `WebCapture.script` run in the `.defaultClient` content world (the page's own scripts can't see them). The script returns JSON: `citation_*`, Dublin Core, `og:`, JSON-LD and the Readability article. `WebPage.details` picks title, authors (`Last, First`), date/year, site, address (canonical only if on the same site; `utm_…` and `#…` dropped) and DOI. `WebPage.readerHTML` lays out the article; a second `WKWebView` with page JavaScript off loads it and prints it with `printOperation(with:)` + `runModal(for:)` (a WKWebView printed with `run()` comes out blank) to a PDF in the temp folder. If printing fails it falls back to `createPDF` (one long page). The PDF's Creator and Keywords are `WebCapture.creator`; `WebCapture.isCapture` checks them, and `PageLabels.label` then returns "", so notes, Copy Quote and the paper note cite `[@key]` with no page (the index stores ""; the My Notes badge says "web page"). The entry is `@online` with `organization` (site), `url` and `urldate`; with a `citation_doi`, the DOI's details are used instead. An address ending in `.pdf` is downloaded and read like a dropped PDF. `SELFTEST web page` runs the whole route on a made-up page (no internet).
 
 ### Index schema
 

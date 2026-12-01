@@ -12,6 +12,7 @@ swiftc -O -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos13.
   PDFSearch.swift -o "$APP/Contents/MacOS/PDFSearch" -lsqlite3
 cp Info.plist "$APP/Contents/Info.plist"
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp Readability/Readability.js "$APP/Contents/Resources/Readability.js"   # Add Web Page… (Mozilla Readability)
 codesign --force -s - "$APP" >/dev/null 2>&1 || true
 echo "--- self-test (bibliography code)"
 "$APP/Contents/MacOS/PDFSearch" --selftest 2>&1 || echo "(self-test did not run)"

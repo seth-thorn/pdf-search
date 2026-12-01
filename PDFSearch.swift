@@ -11,6 +11,7 @@ import Vision
 import CoreImage
 import CoreText
 import ImageIO
+import WebKit
 
 // MARK: - App
 
@@ -36,6 +37,8 @@ struct PDFSearchApp: App {
                     .keyboardShortcut("o")
                 Button("Add Book or Chapter…") { lib.requestAdd([nil]) }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("Add Web Page…") { lib.requestWebPage() }
+                    .keyboardShortcut("l")
                 Button("Add Book Pages from Photos…") { lib.choosePhotos() }
                 Button("Add Folder to Search…") { lib.choose() }
                 Divider()
@@ -351,7 +354,7 @@ struct ContentView: View {
         .onOpenURL { url in lib.handle([url]) }
         .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { lib.offerVaultIfNeeded() } }
         .sheet(item: $lib.addRequest, onDismiss: { lib.nextAdd() }) { req in
-            AddPaperView(file: req.file).environmentObject(lib)
+            AddPaperView(file: req.file, web: req.web).environmentObject(lib)
         }
         .onChange(of: lib.citeTexRequest) { _ in cite(.latex) }
         .onChange(of: lib.zoomRequest) { _ in viewer.zoomToFit() }
@@ -497,11 +500,12 @@ struct ContentView: View {
                 Menu {
                     Button("Add Paper (PDF)…") { lib.choosePapers() }
                     Button("Add Book or Chapter…") { lib.requestAdd([nil]) }
+                    Button("Add Web Page…") { lib.requestWebPage() }
                     Divider()
                     Button("Add Book Pages from Photos…") { lib.choosePhotos() }
                     Button("Add Folder to Search…") { lib.choose() }
                 } label: { Label("Add", systemImage: "plus") }
-                    .help("Add a paper, a book, or a folder to search (or drag a PDF into the window)")
+                    .help("Add a paper, a book, a web page, or a folder to search (or drag a PDF into the window)")
             }
         }
     }
@@ -779,6 +783,7 @@ struct HitRow: View {
         switch hit.entry?.type ?? "" {
         case "book": return "book.closed"
         case "incollection", "inbook": return "book"
+        case "online": return "globe"
         default: return "doc.text"
         }
     }
@@ -858,6 +863,8 @@ struct ReadmeCard: View {
     private let steps: [(String, String)] = [
         ("Add a paper",
          "Drag a PDF onto the window. Check the citation details on the card, then click Add to Library. The PDF is filed in your Papers folder."),
+        ("Add a web page",
+         "Press ⌘L and paste the page’s address. PDF Search saves the article as a clean PDF, like Safari’s Reader, and fills in the citation details. A web page has no page numbers, so its quotes are cited without them."),
         ("Add book pages",
          "Put photos of book pages in the Book Photos folder (File ▸ Open Book Photos Folder), and PDF Search takes them by itself. They become a searchable PDF of the book, in page order. Add one book at a time, or start each book’s photos with its copyright page. A new book always needs its copyright page."),
         ("Find",
@@ -1758,6 +1765,10 @@ final class Viewer: ObservableObject {
     /// pages after it count up from it; on a photo book only this page changes, and it moves to its place.
     func askPageNumber() {
         guard let doc = pdfView.document, let page = pdfView.currentPage else { return }
+        if WebCapture.isCapture(doc) {
+            Library.shared.showFlash("A saved web page has no page numbers")
+            return
+        }
         let index = doc.index(for: page)
         let photo = PageLabels.isPhotoPage(page)
         let alert = NSAlert()
@@ -1978,6 +1989,7 @@ enum CiteStyle { case pandoc, obsidianLink, latex, key }
 struct AddRequest: Identifiable {
     let id = UUID()
     let file: URL?
+    var web = false     // Add Web Page…
 }
 
 /// A photographed page with no page number that you're asked about at the end of an import.
@@ -2436,6 +2448,12 @@ final class Library: ObservableObject {
     func requestAdd(_ files: [URL?]) {
         addQueue += files
         if addRequest == nil { nextAdd() }
+    }
+
+    /// Add Web Page… (⌘L): the Add card, waiting for an address.
+    func requestWebPage() {
+        guard addRequest == nil else { return }
+        addRequest = AddRequest(file: nil, web: true)
     }
 
     func nextAdd() {
@@ -3075,7 +3093,7 @@ final class Library: ObservableObject {
                  quote: r.quote.isEmpty ? nil : DB.highlight(r.quoteHL),
                  comment: r.comment.isEmpty ? nil : DB.highlight(r.commentHL),
                  quoteText: r.quote, commentText: r.comment,
-                 pageIndex: r.page, pageLabel: r.label.isEmpty ? String(r.page + 1) : r.label,
+                 pageIndex: r.page, pageLabel: r.label,
                  notePath: r.kind == "o" ? r.notePath : nil)
     }
 
@@ -3111,7 +3129,7 @@ final class Library: ObservableObject {
             switch r.kind {
             case "s": badge = "about this paper"
             case "o": badge = "paper note"
-            default: badge = (r.kind == "e" ? "★ " : "") + "p. " + (r.label.isEmpty ? String(r.page + 1) : r.label)
+            default: badge = (r.kind == "e" ? "★ " : "") + (r.label.isEmpty ? "web page" : "p. " + r.label)
             }
             var h = Hit(id: r.rowid, path: path, page: r.kind == "o" ? 0 : r.page + 1, badge: badge, snippet: nil, entry: entry)
             h.note = Library.info(r)
@@ -3252,6 +3270,7 @@ struct BibEntry: Identifiable {
         case "article": return "Article"
         case "inproceedings", "conference": return "Paper"
         case "phdthesis", "mastersthesis", "thesis": return "Thesis"
+        case "online": return "Web page"
         default: return type.capitalized
         }
     }
@@ -3511,7 +3530,7 @@ enum CiteKey {
 
 enum BibWriter {
     static let order = ["author", "editor", "title", "booktitle", "journal", "journaltitle", "chapter", "edition",
-                        "volume", "number", "series", "pages", "publisher", "school", "institution", "address",
+                        "volume", "number", "series", "pages", "publisher", "school", "institution", "organization", "address",
                         "year", "month", "date", "doi", "isbn", "issn", "url", "urldate", "note"]
 
     /// Escape characters LaTeX would choke on (not for url/doi/file).
@@ -3757,6 +3776,48 @@ enum SelfTest {
             let back = PDFDocument(url: file)?.page(at: 0)
             print("SELFTEST page marker: \(back.map { PageLabels.label(of: $0, index: 0) } ?? "-"), markers=\(back?.annotations.filter(PageLabels.isMarker).count ?? -1) (expect 178, 1)")
         }
+        webPage()
+    }
+
+    private static var webLine: String?
+
+    /// Saves a made-up article the way Add Web Page… does (no internet needed), and checks the PDF.
+    static func webPage() {
+        print("SELFTEST web address: \(WebPage.webURL("https://example.org/a b") == nil) \(WebPage.webURL("www.example.org/x")?.absoluteString ?? "-") \(WebPage.shouldCapture("https://doi.org/10.1162/0148926", webCard: true)) \(WebPage.shouldCapture("https://example.org/doi/10.1177/03063127", webCard: true)) \(WebPage.shouldCapture("https://example.org/doi/10.1177/03063127", webCard: false)) (expect true https://www.example.org/x false true false)")
+        _ = NSApplication.shared
+        let paras = (1...40).map { "<p>Paragraph \($0): the glitch is a wonderful interruption that shifts an object away from its ordinary form and discourse, towards the ruins of destroyed meaning.</p>" }.joined()
+        let html = """
+        <html><head><title>Noise and Failure | Test Site</title>
+        <meta name="citation_author" content="Cascone, Kim"><meta name="citation_publication_date" content="2000/12/01">
+        <meta property="og:site_name" content="Test Site"></head>
+        <body><nav><a href="/">Home</a> <a href="/menu">Menu item</a></nav>
+        <article><h1>Noise and Failure</h1>\(paras)</article><footer>Cookie settings</footer></body></html>
+        """
+        // a watchdog, so a stuck page can't stop the build
+        DispatchQueue.global().asyncAfter(deadline: .now() + 120) {
+            if SelfTest.webLine == nil { print("SELFTEST web page: timed out"); exit(0) }
+        }
+        let url = URL(string: "https://example.org/articles/noise?utm_source=x#top")!
+        Task { @MainActor in
+            do {
+                let c = try await WebCapture.capture(url, html: html) { _ in }
+                let doc = PDFDocument(url: c.pdf)
+                let text = (0..<(doc?.pageCount ?? 0)).compactMap { doc?.page(at: $0)?.string }.joined(separator: " ")
+                // what a save in the viewer does: the mark must survive it
+                let again = c.pdf.deletingLastPathComponent().appendingPathComponent("again-" + c.pdf.lastPathComponent)
+                _ = doc?.write(to: again)
+                let back = PDFDocument(url: again)
+                let label = back?.page(at: 0).map { PageLabels.label(of: $0, index: 0) } ?? "-"
+                SelfTest.webLine = "pages=\(c.pages) paged=\(c.paged) title=\(c.details.title) authors=\(c.details.authors) year=\(c.details.year) site=\(c.details.site) url=\(c.details.url) article=\(text.contains("Paragraph 40")) menu=\(text.contains("Menu item")) marked=\(WebCapture.isCapture(back)) label=[\(label)] (expect 2 or more pages, paged=true, Noise and Failure, [\"Cascone, Kim\"], 2000, Test Site, https://example.org/articles/noise, true false true [])"
+                try? FileManager.default.removeItem(at: c.pdf)
+                try? FileManager.default.removeItem(at: again)
+            } catch {
+                SelfTest.webLine = "FAILED: \(error.localizedDescription)"
+            }
+        }
+        let end = Date().addingTimeInterval(110)
+        while SelfTest.webLine == nil && Date() < end { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1)) }
+        print("SELFTEST web page: \(SelfTest.webLine ?? "timed out")")
     }
 }
 
@@ -3918,6 +3979,9 @@ enum Marginalia {
         var bits: [String] = []
         if let e = entry { bits.append(e.shortCite); bits.append("`[@\(e.key)]`") }
         bits.append("[Open in PDF Search](\(link(path: pdfPath, page: 1)))")
+        if let e = entry, e.type == "online", let u = e.fields["url"], !u.isEmpty {
+            bits.append(u.contains(where: { $0 == "(" || $0 == ")" || $0 == " " }) ? "[Original page](<\(u)>)" : "[Original page](\(u))")
+        }
         return h + bits.joined(separator: " · ") + "\n\n"
     }
 
@@ -3926,8 +3990,9 @@ enum Marginalia {
         b += "*This section is updated automatically from the PDF (its summary and highlights). Write them in PDF Search; write your own notes below this section — they're never touched.*\n\n"
         if !summary.isEmpty { b += "## Summary\n\n" + summary + "\n\n" }
         func entryText(_ n: MarginNote) -> String {
-            let pageLink = "[p. \(n.pageLabel)](\(link(path: pdfPath, page: n.pageIndex + 1)))"
-            let cite = entry.map { " [@\($0.key), p. \(n.pageLabel)]" } ?? ""
+            // a saved web page has no page numbers: its link just opens the passage, and the citation has no page
+            let pageLink = "[\(n.pageLabel.isEmpty ? "open" : "p. " + n.pageLabel)](\(link(path: pdfPath, page: n.pageIndex + 1)))"
+            let cite = entry.map { n.pageLabel.isEmpty ? " [@\($0.key)]" : " [@\($0.key), p. \(n.pageLabel)]" } ?? ""
             var t = n.quote.isEmpty ? "**\(pageLink)**\(cite)\n\n" : "> “\(n.quote)” (\(pageLink))\(cite)\n\n"
             if !n.comment.isEmpty { t += n.comment + "\n\n" }
             return t
@@ -4202,7 +4267,7 @@ struct NoteCard: View {
                 } else {
                     Image(systemName: "note.text").foregroundStyle(.secondary)
                 }
-                Button("Page \(note.pageLabel)") { viewer.reveal(note) }
+                Button(note.pageLabel.isEmpty ? "Go to passage" : "Page \(note.pageLabel)") { viewer.reveal(note) }
                     .buttonStyle(.link)
                     .help("Go to this passage")
                 Spacer()
@@ -4295,7 +4360,7 @@ struct NoteCard: View {
 // MARK: - Adding papers and books (DOI / arXiv / ISBN lookup)
 
 enum EntryKind: String, CaseIterable, Identifiable {
-    case article, inproceedings, book, incollection, thesis, misc
+    case article, inproceedings, book, incollection, thesis, online, misc
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -4304,6 +4369,7 @@ enum EntryKind: String, CaseIterable, Identifiable {
         case .book: return "Book"
         case .incollection: return "Book chapter"
         case .thesis: return "Thesis"
+        case .online: return "Web page"
         case .misc: return "Other"
         }
     }
@@ -4315,6 +4381,7 @@ enum EntryKind: String, CaseIterable, Identifiable {
         case .inproceedings: return "Proceedings / conference"
         case .incollection: return "Book title"
         case .thesis: return "University"
+        case .online: return "Website"
         case .misc: return "Published in"
         case .book: return nil
         }
@@ -4363,6 +4430,7 @@ enum Lookup {
         case "book", "monograph", "edited-book", "reference-book": return .book
         case "chapter", "book-chapter", "book-section", "book-part", "entry", "entry-encyclopedia": return .incollection
         case "thesis", "dissertation": return .thesis
+        case "webpage", "post-weblog", "post": return .online
         default: return .misc
         }
     }
@@ -4482,7 +4550,11 @@ enum Lookup {
 
 /// The state behind the Add card. (Its async methods run on the main thread, since they update the card.)
 final class AddPaperModel: ObservableObject {
-    let file: URL?
+    @Published var file: URL?           // for a web page: its PDF, once saved
+    let web: Bool                       // Add Web Page…
+    @Published var captured = false     // the PDF is a page saved (or downloaded) from the web
+    @Published var urldate = ""
+    private var lastText = ""
     @Published var status = ""
     @Published var busy = false
     @Published var lookupText = ""
@@ -4503,9 +4575,10 @@ final class AddPaperModel: ObservableObject {
     @Published var move = true
     private var started = false
 
-    init(file: URL?) {
+    init(file: URL?, web: Bool = false) {
         self.file = file
-        if file == nil { kind = .book }
+        self.web = web
+        if web { kind = .online } else if file == nil { kind = .book }
     }
 
     var fileInLibrary: Bool {
@@ -4518,9 +4591,15 @@ final class AddPaperModel: ObservableObject {
         guard !started else { return }
         started = true
         guard let f = file else {
-            status = "Type the ISBN (or a DOI) and press Look Up, or fill in the details by hand."
+            status = web ? "Paste the web page’s address above."
+                         : "Type the ISBN (or a DOI) and press Look Up, or fill in the details by hand."
             return
         }
+        await readPDF(f)
+    }
+
+    @MainActor
+    private func readPDF(_ f: URL) async {
         busy = true
         status = "Reading the PDF…"
         let found = await Task.detached { Lookup.scan(f) }.value
@@ -4549,7 +4628,9 @@ final class AddPaperModel: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            if let d = Lookup.doi(in: s) {
+            if WebPage.shouldCapture(s, webCard: web), let u = WebPage.webURL(s) {
+                await capture(u)
+            } else if let d = Lookup.doi(in: s) {
                 status = "Looking up DOI \(d)…"
                 apply(try await Lookup.csl(doi: d))
                 status = "Found on doi.org. Check the details, then Add to Library."
@@ -4580,6 +4661,73 @@ final class AddPaperModel: ObservableObject {
             }
         } catch {
             status = "Lookup didn't work (\(error.localizedDescription)). Check the internet connection, or fill in the details by hand."
+        }
+    }
+
+    /// Pasting a web address on the Add Web Page card starts at once.
+    @MainActor
+    func textChanged(_ new: String) {
+        defer { lastText = new }
+        guard web, !busy, new.count - lastText.count > 8, WebPage.webURL(new) != nil else { return }
+        Task { await lookUp() }
+    }
+
+    /// A web page: saved as a PDF in reader view, with the details the page gives.
+    @MainActor
+    private func capture(_ u: URL) async {
+        if u.pathExtension.lowercased() == "pdf" { await download(u); return }
+        do {
+            let c = try await WebCapture.capture(u) { [weak self] in self?.status = $0 }
+            let d = c.details
+            file = c.pdf
+            captured = true
+            move = true
+            kind = .online
+            title = d.title
+            authors = d.authors.joined(separator: "; ")
+            year = d.year
+            container = d.site
+            url = d.url
+            urldate = WebPage.isoDay(Date())
+            editors = ""; publisher = ""; place = ""; volume = ""; issue = ""; pages = ""; isbn = ""; doi = ""
+            var note = "Saved the page as a PDF (\(c.pages) \(c.pages == 1 ? "page" : "pages"))."
+            if !d.doi.isEmpty, let j = try? await Lookup.csl(doi: d.doi) {
+                apply(j)
+                url = d.url
+                note += " Its DOI gave the details."
+            } else if d.authors.isEmpty {
+                note += " No author was found on the page."
+            }
+            status = note + " Check the details, then Add to Library."
+        } catch {
+            status = "Couldn’t save the page: \(error.localizedDescription)"
+        }
+    }
+
+    /// An address that is a PDF: download it, then treat it like a dropped PDF.
+    @MainActor
+    private func download(_ u: URL) async {
+        status = "Downloading the PDF…"
+        do {
+            var req = URLRequest(url: u)
+            req.setValue(Lookup.userAgent, forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 60
+            let (tmp, resp) = try await URLSession.shared.download(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+            let out = try WebCapture.folder().appendingPathComponent(UUID().uuidString + ".pdf")
+            try FileManager.default.moveItem(at: tmp, to: out)
+            guard code < 400, PDFDocument(url: out) != nil else {
+                status = "That address didn’t give a PDF (\(code))."
+                return
+            }
+            file = out
+            captured = true
+            move = true
+            kind = .article
+            await readPDF(out)
+            if doi.isEmpty && url.isEmpty { url = WebPage.cleanURL(u).absoluteString }
+        } catch {
+            status = "Couldn’t download the PDF: \(error.localizedDescription)"
         }
     }
 
@@ -4673,6 +4821,9 @@ final class AddPaperModel: ObservableObject {
             f["address"] = place; f["pages"] = pages; f["isbn"] = isbn
         case .thesis:
             f["school"] = container
+        case .online:
+            f["organization"] = container
+            if !url.isEmpty { f["url"] = url; f["urldate"] = urldate.isEmpty ? WebPage.isoDay(Date()) : urldate }
         case .misc:
             f["howpublished"] = container
         }
@@ -4686,8 +4837,8 @@ struct AddPaperView: View {
     @EnvironmentObject var lib: Library
     @StateObject private var m: AddPaperModel
 
-    init(file: URL?) {
-        _m = StateObject(wrappedValue: AddPaperModel(file: file))
+    init(file: URL?, web: Bool = false) {
+        _m = StateObject(wrappedValue: AddPaperModel(file: file, web: web))
     }
 
     var key: String { m.key(existing: lib.bib.libraryKeys) }
@@ -4695,17 +4846,21 @@ struct AddPaperView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
-                Text(m.file == nil ? "Add a Book or Chapter" : "Add to Library").font(.title2.weight(.semibold))
+                Text(m.web ? "Add a Web Page" : m.file == nil ? "Add a Book or Chapter" : "Add to Library").font(.title2.weight(.semibold))
                 Spacer()
-                if let f = m.file {
+                if m.captured, let host = URL(string: m.url)?.host {
+                    Text(host).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).frame(maxWidth: 260, alignment: .trailing)
+                } else if let f = m.file {
                     Text(f.lastPathComponent).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle).frame(maxWidth: 260, alignment: .trailing)
                 }
             }
             HStack(spacing: 8) {
-                TextField("DOI, ISBN, arXiv ID or title", text: $m.lookupText)
+                TextField(m.web ? "Web page address (https://…)" : "DOI, ISBN, arXiv ID, title or web address", text: $m.lookupText)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { Task { await m.lookUp() } }
+                    .onSubmit { if !m.busy { Task { await m.lookUp() } } }
+                    .onChange(of: m.lookupText) { m.textChanged($0) }
                 Button("Look Up") { Task { await m.lookUp() } }
                     .disabled(m.busy || m.lookupText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -4745,7 +4900,7 @@ struct AddPaperView: View {
                     TextField("ISBN", text: $m.isbn)
                 }
                 TextField("DOI", text: $m.doi)
-                if m.doi.isEmpty { TextField("URL", text: $m.url) }
+                if m.doi.isEmpty || m.kind == .online { TextField("URL", text: $m.url) }
             }
             .formStyle(.grouped)
             .frame(minHeight: 300)
@@ -4754,12 +4909,12 @@ struct AddPaperView: View {
                 Text("Citation key").foregroundStyle(.secondary)
                 Text("@" + key).font(.body.monospaced()).textSelection(.enabled)
             }
-            if m.file != nil && !m.fileInLibrary {
+            if m.file != nil && !m.fileInLibrary && !m.captured {
                 Toggle("Move the PDF into Papers/Library (uncheck to copy it instead)", isOn: $m.move)
                     .font(.callout)
             }
             HStack {
-                Text(m.file == nil ? "Added to library.bib (no PDF)."
+                Text(m.file == nil ? (m.web && m.title.isEmpty ? "The page is saved as a PDF, in reader view." : "Added to library.bib (no PDF).")
                      : "Saved as Papers/Library/\(key).pdf and added to library.bib.")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -4778,6 +4933,503 @@ struct AddPaperView: View {
         .frame(width: 600)
         .task { await m.start() }
     }
+}
+
+// MARK: - Web pages (Add Web Page…: the article in reader view, saved as a PDF)
+
+/// What a web page says about itself, and the clean reader-view page made from it.
+/// (No Apple frameworks here, so it can be tested anywhere; WebCapture does the browsing and printing.)
+enum WebPage {
+    /// A web address pasted on the Add card: http(s)://… or www.…
+    static func webURL(_ s: String) -> URL? {
+        var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !t.contains(where: { $0.isWhitespace }) else { return nil }
+        if t.lowercased().hasPrefix("www.") { t = "https://" + t }
+        guard let u = URL(string: t), let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = u.host, host.contains(".") else { return nil }
+        return u
+    }
+
+    /// Should this address be saved as a page? doi.org links and arXiv go to their own lookups instead;
+    /// elsewhere a DOI in the address is looked up, unless the card is Add Web Page.
+    static func shouldCapture(_ s: String, webCard: Bool) -> Bool {
+        guard let u = webURL(s) else { return false }
+        if (u.host ?? "").lowercased().hasSuffix("doi.org") || (u.host ?? "").lowercased().hasSuffix("arxiv.org") { return false }
+        return webCard || Lookup.doi(in: s) == nil
+    }
+
+    /// The address without tracking bits (utm_…, fbclid…) or a #fragment.
+    static func cleanURL(_ u: URL) -> URL {
+        guard var c = URLComponents(url: u, resolvingAgainstBaseURL: false) else { return u }
+        c.fragment = nil
+        if let q = c.queryItems {
+            let junk: Set<String> = ["fbclid", "gclid", "mc_cid", "mc_eid", "ref_src", "igshid", "si"]
+            let kept = q.filter { !($0.name.lowercased().hasPrefix("utm_") || junk.contains($0.name.lowercased())) }
+            c.queryItems = kept.isEmpty ? nil : kept
+        }
+        return c.url ?? u
+    }
+
+    struct Details {
+        var title = ""
+        var authors: [String] = []      // "Last, First"
+        var date = ""                   // as the page gives it
+        var year = ""
+        var site = ""
+        var url = ""
+        var doi = ""
+        var lang = ""
+        var dir = ""
+        var content = ""                // the article, as HTML (from Readability)
+    }
+
+    /// Reads what WebCapture.script returned. nil when Readability found no article.
+    static func details(json: String, fallbackURL: URL) -> Details? {
+        guard let data = json.data(using: .utf8),
+              let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        func str(_ k: String, _ d: [String: Any]) -> String {
+            ((d[k] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func list(_ k: String, _ d: [String: Any]) -> [String] {
+            ((d[k] as? [Any]) ?? []).compactMap { $0 as? String }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        func first(_ xs: [String]) -> String { xs.first { !$0.isEmpty } ?? "" }
+        guard let art = j["article"] as? [String: Any], !str("content", art).isEmpty else { return nil }
+        let ld = (j["ld"] as? [String: Any]) ?? [:]
+        var d = Details()
+        d.content = str("content", art).replacingOccurrences(of: " loading=\"lazy\"", with: "")
+        d.lang = str("lang", art)
+        d.dir = str("dir", art)
+
+        // the address: the page's own canonical one if it's on the same site, else where we ended up
+        let here = URL(string: str("url", j)) ?? fallbackURL
+        var page = here
+        if let canon = URL(string: str("canonical", j)), ["http", "https"].contains(canon.scheme?.lowercased() ?? ""),
+           let a = canon.host?.lowercased(), let b = here.host?.lowercased(),
+           a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a) {
+            page = canon
+        }
+        d.url = cleanURL(page).absoluteString
+
+        var host = (page.host ?? "").lowercased()
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        d.site = first([str("siteName", j), str("siteName", art), str("publisher", ld), host])
+        d.title = tidyTitle(first([str("citationTitle", j), str("headline", ld), str("title", art), str("ogTitle", j), str("docTitle", j)]),
+                            site: d.site)
+
+        // authors: scholarly tags first, then the page's structured data, then its byline
+        var names = list("citationAuthors", j)
+        if names.isEmpty { names = list("authors", ld) }
+        if names.isEmpty { names = list("dcCreators", j) }
+        if names.isEmpty { names = list("authorMeta", j).filter { !$0.contains("://") && !$0.hasPrefix("@") }.flatMap(people) }
+        if names.isEmpty { names = people(str("byline", art)) }
+        var seen = Set<String>()
+        d.authors = names.map(tidyName).filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+
+        d.date = first([str("citationDate", j), str("date", ld), str("published", j), str("publishedTime", art)])
+        d.year = d.date.range(of: "(19|20)[0-9]{2}", options: .regularExpression).map { String(d.date[$0]) } ?? ""
+        d.doi = Lookup.doi(in: str("citationDOI", j)) ?? ""
+        return d
+    }
+
+    /// "Noise and Failure | Test Site" → "Noise and Failure"
+    static func tidyTitle(_ t: String, site: String) -> String {
+        var s = t.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !site.isEmpty else { return s }
+        for sep in [" | ", " - ", " – ", " — ", " · ", " :: "] {
+            if s.lowercased().hasSuffix((sep + site).lowercased()) { s = String(s.dropLast(sep.count + site.count)); break }
+        }
+        return s
+    }
+
+    /// Names in a byline: "By Rosa Menkman and Kim Cascone | Staff" → ["Rosa Menkman", "Kim Cascone"]
+    static func people(_ byline: String) -> [String] {
+        var t = byline.replacingOccurrences(of: "\n", with: " ")
+        for sep in [" | ", " · ", " — ", " – ", "\t"] {
+            if let r = t.range(of: sep) { t = String(t[..<r.lowerBound]) }
+        }
+        t = t.replacingOccurrences(of: "^\\s*((written|words|text|story|posted)\\s+)?by[:\\s]+", with: "",
+                                   options: [.regularExpression, .caseInsensitive])
+        t = t.replacingOccurrences(of: "\\s*(,|;|\\band\\b|&)\\s*", with: "\u{1}", options: [.regularExpression, .caseInsensitive])
+        let roles = ["staff", "editor", "writer", "reporter", "correspondent", "contributor", "updated", "published",
+                     "minute", "read", "team", "desk", "news", "photo", "illustration"]
+        return t.components(separatedBy: "\u{1}").map { $0.trimmingCharacters(in: .whitespaces) }.filter { p in
+            let words = p.split(separator: " ")
+            let lower = p.lowercased()
+            return (2...5).contains(words.count) && !p.contains(where: { $0.isNumber })
+                && !roles.contains(where: { lower.contains($0) })
+                && words.contains(where: { $0.first?.isUppercase ?? false })
+        }
+    }
+
+    /// "ROSA MENKMAN" → "Menkman, Rosa"; "Menkman, Rosa" stays.
+    static func tidyName(_ n: String) -> String {
+        var s = n.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        if s.count > 3, s == s.uppercased(), s.contains(where: { $0.isLetter }) { s = s.capitalized }
+        return Lookup.lastFirst(s)
+    }
+
+    /// "Menkman, Rosa" → "Rosa Menkman", for the page heading.
+    static func displayName(_ n: String) -> String {
+        let parts = n.components(separatedBy: ", ")
+        return parts.count == 2 ? parts[1] + " " + parts[0] : n
+    }
+
+    static func escape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    /// "2026-12-01"
+    static func isoDay(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone.current
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: d)
+    }
+
+    /// "1 December 2026" (the reader's own long date style)
+    static func longDay(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateStyle = .long
+        f.timeStyle = .none
+        return f.string(from: d)
+    }
+
+    /// The page's own date, written out when it's a full date ("2011-03-04T…" → "4 March 2011").
+    static func shownDate(_ raw: String, year: String) -> String {
+        let raw = raw.replacingOccurrences(of: "/", with: "-")       // citation tags often write 2011/03/04
+        if let r = raw.range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}", options: .regularExpression) {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd"
+            if let d = f.date(from: String(raw[r])) { return longDay(d) }
+        }
+        return year
+    }
+
+    /// The article as a clean page, like Safari's Reader: heading, byline, where it came from and when, then the text.
+    static func readerHTML(_ d: Details, captured: Date) -> String {
+        let when = shownDate(d.date, year: d.year)
+        var head = "<header>"
+        if !d.site.isEmpty { head += "<p class=\"site\">\(escape(d.site))</p>" }
+        head += "<h1 class=\"title\">\(escape(d.title))</h1>"
+        if !d.authors.isEmpty { head += "<p class=\"byline\">\(escape(d.authors.map(displayName).joined(separator: ", ")))</p>" }
+        var source: [String] = []
+        if !when.isEmpty { source.append(escape(when)) }
+        source.append("<a href=\"\(escape(d.url))\">\(escape(d.url))</a>")
+        head += "<p class=\"source\">\(source.joined(separator: " · "))<br>Saved \(escape(longDay(captured)))</p></header>"
+        let lang = d.lang.isEmpty ? "" : " lang=\"\(escape(d.lang))\""
+        let dir = d.dir.isEmpty ? "" : " dir=\"\(escape(d.dir))\""
+        return """
+        <!DOCTYPE html>
+        <html\(lang)\(dir)><head><meta charset="utf-8"><title>\(escape(d.title))</title>
+        <style>\(css)</style></head>
+        <body><article>\(head)
+        <div class="content">\(d.content)</div>
+        </article></body></html>
+        """
+    }
+
+    static let css = """
+    html { -webkit-text-size-adjust: none; }
+    body { margin: 0; color: #111; background: #fff;
+           font: 11.5pt/1.55 "New York", "Iowan Old Style", Georgia, serif; }
+    @media screen { body { padding: 48px 56px; } }
+    header { margin: 0 0 1.4em; padding: 0 0 1em; border-bottom: 0.5pt solid #bbb; }
+    .site { font: 600 8.5pt/1.3 -apple-system, "Helvetica Neue", sans-serif; letter-spacing: .05em;
+            text-transform: uppercase; color: #666; margin: 0 0 .6em; }
+    h1.title { font-size: 21pt; line-height: 1.2; margin: 0 0 .4em; }
+    .byline { font-size: 12pt; margin: 0 0 .4em; }
+    .source { font: 8.5pt/1.45 -apple-system, "Helvetica Neue", sans-serif; color: #666; margin: 0; overflow-wrap: anywhere; }
+    .source a { color: #666; }
+    .content h1, .content h2, .content h3, .content h4, .content h5 { line-height: 1.25; margin: 1.3em 0 .5em;
+            break-after: avoid; page-break-after: avoid; }
+    .content h1 { font-size: 17pt; } .content h2 { font-size: 15pt; } .content h3 { font-size: 13pt; }
+    .content h4, .content h5 { font-size: 11.5pt; }
+    p { margin: 0 0 .8em; orphans: 3; widows: 3; }
+    a { color: #1a4f8b; text-decoration: none; }
+    img, svg, video { max-width: 100%; height: auto; }
+    figure { margin: 1em 0; break-inside: avoid; page-break-inside: avoid; }
+    figure img, p > img:only-child { display: block; margin: 0 auto; max-height: 8in; object-fit: contain; }
+    figcaption { font: 9pt/1.4 -apple-system, "Helvetica Neue", sans-serif; color: #555; margin-top: .4em; }
+    blockquote { margin: 1em 0; padding: 0 0 0 1em; border-left: 2pt solid #ccc; color: #333; }
+    pre, code, kbd { font: 9pt/1.4 Menlo, monospace; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f4f4f4; padding: .6em .8em; break-inside: avoid; }
+    table { border-collapse: collapse; font-size: 9.5pt; margin: 1em 0; max-width: 100%; }
+    td, th { border: 0.5pt solid #ccc; padding: 3pt 5pt; vertical-align: top; }
+    ul, ol { padding-left: 1.6em; } li { margin: 0 0 .3em; }
+    hr { border: 0; border-top: 0.5pt solid #ccc; margin: 1.5em 0; }
+    """
+}
+
+/// Add Web Page…: opens the page out of sight, finds the article with Mozilla's Readability (the code behind
+/// Firefox's Reader View, bundled in the app as Readability.js), lays it out as a clean page and prints it to a PDF.
+/// A saved page has no page numbers, so its PDF is marked (Creator and Keywords) and cited without them.
+final class WebCapture: NSObject, WKNavigationDelegate {
+    static let creator = "PDF Search web capture"
+
+    struct Capture {
+        let pdf: URL
+        let details: WebPage.Details
+        let pages: Int
+        let paged: Bool         // false = printing didn't work, so it's one long page
+    }
+
+    enum Failure: LocalizedError {
+        case noReadability, noArticle, noPDF
+        var errorDescription: String? {
+            switch self {
+            case .noReadability: return "Readability.js is missing from the app. Build it again with build.sh."
+            case .noArticle: return "no article was found on the page. If it needs a sign-in, open it in your browser, choose File ▸ Export as PDF, and drag that PDF here."
+            case .noPDF: return "the PDF couldn't be made."
+            }
+        }
+    }
+
+    /// Is this PDF a saved web page? (Then it has no page numbers to cite.)
+    static func isCapture(_ doc: PDFDocument?) -> Bool {
+        guard let a = doc?.documentAttributes else { return false }
+        if (a[PDFDocumentAttribute.creatorAttribute] as? String) == creator { return true }
+        return a[PDFDocumentAttribute.keywordsAttribute].map { String(describing: $0).contains(creator) } ?? false
+    }
+
+    /// Where pages wait between being saved and Add to Library (which moves them into Papers/Library).
+    static func folder() throws -> URL {
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("PDF Search web pages", isDirectory: true)
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    /// Saves the page at `url`. `html`, if given, is used instead of fetching the page (the self-test).
+    @MainActor
+    static func capture(_ url: URL, html: String? = nil, progress: @escaping (String) -> Void) async throws -> Capture {
+        guard let r = Bundle.main.url(forResource: "Readability", withExtension: "js"),
+              let readability = try? String(contentsOf: r, encoding: .utf8) else { throw Failure.noReadability }
+        let job = WebCapture()
+        defer { job.done() }
+        return try await job.run(url, html: html, readability: readability, progress: progress)
+    }
+
+    private let window: NSWindow
+    private var waiting: CheckedContinuation<Void, Error>?
+    private var loadGen = 0
+    private var printed: CheckedContinuation<Bool, Never>?
+
+    private override init() {
+        // an invisible window off the screen: the page has to be in a window to be printed
+        window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 760, height: 1000),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+        super.init()
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+    }
+
+    private func done() {
+        (window.contentView as? WKWebView)?.stopLoading()
+        window.contentView = nil
+        window.close()
+    }
+
+    private static func webView(javaScript: Bool) -> WKWebView {
+        let c = WKWebViewConfiguration()
+        c.websiteDataStore = .nonPersistent()                         // nothing kept: no cookies, no history
+        c.applicationNameForUserAgent = "Version/18.0 Safari/605.1.15"
+        c.defaultWebpagePreferences.allowsContentJavaScript = javaScript
+        return WKWebView(frame: NSRect(x: 0, y: 0, width: 760, height: 1000), configuration: c)
+    }
+
+    @MainActor
+    private func run(_ url: URL, html: String?, readability: String, progress: @escaping (String) -> Void) async throws -> Capture {
+        progress("Opening the page…")
+        let page = WebCapture.webView(javaScript: true)
+        page.navigationDelegate = self
+        window.contentView = page
+        window.orderBack(nil)
+        try await load(timeout: 30) {
+            if let h = html { page.loadHTMLString(h, baseURL: url) } else { page.load(URLRequest(url: url, timeoutInterval: 30)) }
+        }
+        if html == nil { try? await Task.sleep(nanoseconds: 1_500_000_000) }    // pages that fill themselves in after loading
+
+        progress("Finding the article…")
+        _ = try await evaluate(readability + "\n;'ok'", in: page)
+        let json = try await evaluate(WebCapture.script, in: page)
+        guard let d = WebPage.details(json: json, fallbackURL: page.url ?? url) else { throw Failure.noArticle }
+        page.stopLoading()
+
+        progress("Making the PDF…")
+        let render = WebCapture.webView(javaScript: false)                   // the article's own scripts never run
+        render.navigationDelegate = self
+        window.contentView = render
+        try await load(timeout: 30) {
+            render.loadHTMLString(WebPage.readerHTML(d, captured: Date()), baseURL: URL(string: d.url) ?? url)
+        }
+        let out = try WebCapture.folder().appendingPathComponent(UUID().uuidString + ".pdf")
+        var doc: PDFDocument?
+        var paged = true
+        if await printPDF(render, to: out), let p = PDFDocument(url: out), WebCapture.hasText(p) { doc = p }
+        if doc == nil {
+            paged = false
+            if let data = try? await longPDF(render), let p = PDFDocument(data: data), WebCapture.hasText(p) { doc = p }
+        }
+        guard let pdf = doc else { throw Failure.noPDF }
+        var a = pdf.documentAttributes ?? [:]
+        a[PDFDocumentAttribute.titleAttribute] = d.title
+        a[PDFDocumentAttribute.authorAttribute] = d.authors.map(WebPage.displayName).joined(separator: ", ")
+        a[PDFDocumentAttribute.subjectAttribute] = d.url
+        a[PDFDocumentAttribute.creatorAttribute] = WebCapture.creator
+        a[PDFDocumentAttribute.keywordsAttribute] = [WebCapture.creator]
+        pdf.documentAttributes = a
+        guard pdf.write(to: out) else { throw Failure.noPDF }
+        return Capture(pdf: out, details: d, pages: pdf.pageCount, paged: paged)
+    }
+
+    private static func hasText(_ doc: PDFDocument) -> Bool {
+        doc.pageCount > 0 && !(doc.page(at: 0)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    // MARK: loading
+
+    /// Starts a load and waits for it to finish. After `timeout` seconds it goes on with whatever has arrived.
+    @MainActor
+    private func load(timeout: Double, _ start: () -> Void) async throws {
+        loadGen += 1
+        let gen = loadGen
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            waiting = c
+            start()
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                if self?.loadGen == gen { self?.finish(nil) }
+            }
+        }
+    }
+
+    private func finish(_ error: Error?) {
+        guard let c = waiting else { return }
+        waiting = nil
+        if let e = error { c.resume(throwing: e) } else { c.resume() }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finish(nil) }
+    // after the page has started to arrive, a failure still leaves something to read
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(nil) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code == NSURLErrorCancelled { return }      // a redirect, or the page replacing itself
+        finish(error)
+    }
+
+    /// Runs JavaScript in its own world (the page's scripts can't see or change it) and returns its text result.
+    @MainActor
+    private func evaluate(_ js: String, in web: WKWebView) async throws -> String {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<String, Error>) in
+            web.evaluateJavaScript(js, in: nil, in: .defaultClient) { result in
+                switch result {
+                case .success(let v): c.resume(returning: (v as? String) ?? "")
+                case .failure(let e): c.resume(throwing: e)
+                }
+            }
+        }
+    }
+
+    // MARK: printing
+
+    /// Prints the page into pages (margins, nothing cut across a line), saved straight to `out`.
+    @MainActor
+    private func printPDF(_ web: WKWebView, to out: URL) async -> Bool {
+        let info = NSPrintInfo(dictionary: [.jobSavingURL: out])
+        info.jobDisposition = .save
+        info.topMargin = 54
+        info.bottomMargin = 54
+        info.leftMargin = 64
+        info.rightMargin = 64
+        info.horizontalPagination = .fit
+        info.verticalPagination = .automatic
+        info.isHorizontallyCentered = false
+        info.isVerticallyCentered = false
+        let op = web.printOperation(with: info)
+        op.showsPrintPanel = false
+        op.showsProgressPanel = false
+        op.view?.frame = web.bounds
+        return await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            printed = c
+            // runModal(for:) is needed: a WKWebView printed with run() comes out blank
+            op.runModal(for: window, delegate: self, didRun: #selector(printDidRun(_:success:contextInfo:)), contextInfo: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.printFinished(false) }
+        }
+    }
+
+    @objc private func printDidRun(_ op: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
+        printFinished(success)
+    }
+
+    private func printFinished(_ ok: Bool) {
+        guard let c = printed else { return }
+        printed = nil
+        c.resume(returning: ok)
+    }
+
+    /// If printing fails: the whole article as one long page.
+    @MainActor
+    private func longPDF(_ web: WKWebView) async throws -> Data {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Data, Error>) in
+            web.createPDF(configuration: WKPDFConfiguration()) { c.resume(with: $0) }
+        }
+    }
+
+    /// Runs after Readability.js: reads the page's citation tags and asks Readability for the article.
+    /// Returns JSON for WebPage.details.
+    static let script = #"""
+    (() => {
+      const tag = (n) => Array.from(document.querySelectorAll(`meta[name="${n}" i], meta[property="${n}" i]`))
+        .map(m => (m.getAttribute('content') || '').trim()).filter(Boolean);
+      const one = (...names) => { for (const n of names) { const v = tag(n)[0]; if (v) return v; } return ''; };
+      const ld = {};
+      for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+        try {
+          const j = JSON.parse(s.textContent);
+          const items = [].concat(j).flatMap(x => x && x['@graph'] ? x['@graph'] : [x]);
+          for (const it of items) {
+            if (!it) continue;
+            const type = [].concat(it['@type'] || []).join(' ');
+            if (!/Article|Posting|Report|WebPage|Blog/.test(type)) continue;
+            if (!ld.headline && typeof it.headline === 'string') ld.headline = it.headline;
+            if (!ld.authors) {
+              const a = [].concat(it.author || []).map(x => typeof x === 'string' ? x : (x && x.name)).filter(x => typeof x === 'string');
+              if (a.length) ld.authors = a;
+            }
+            if (!ld.date && it.datePublished) ld.date = String(it.datePublished);
+            if (!ld.publisher && it.publisher) ld.publisher = typeof it.publisher === 'string' ? it.publisher : (it.publisher.name || '');
+          }
+        } catch (e) {}
+      }
+      const canon = document.querySelector('link[rel="canonical"]');
+      const info = {
+        url: location.href,
+        canonical: canon ? canon.href : '',
+        docTitle: document.title || '',
+        citationTitle: one('citation_title', 'dc.title'),
+        citationAuthors: tag('citation_author'),
+        citationDate: one('citation_publication_date', 'citation_date', 'citation_online_date'),
+        citationDOI: one('citation_doi', 'dc.identifier', 'prism.doi'),
+        dcCreators: tag('dc.creator'),
+        authorMeta: tag('author').concat(tag('article:author'), tag('parsely-author'), tag('sailthru.author')),
+        ogTitle: one('og:title', 'twitter:title'),
+        siteName: one('og:site_name', 'application-name'),
+        published: one('article:published_time', 'date', 'dc.date', 'pubdate'),
+        ld: ld,
+        article: null,
+      };
+      try {
+        const a = new Readability(document.cloneNode(true)).parse();
+        if (a) info.article = { title: a.title || '', byline: a.byline || '', content: a.content || '',
+          siteName: a.siteName || '', publishedTime: a.publishedTime || '', lang: a.lang || '', dir: a.dir || '' };
+      } catch (e) { info.error = String(e); }
+      return JSON.stringify(info);
+    })()
+    """#
 }
 
 // MARK: - Book pages from photos
@@ -6074,8 +6726,10 @@ enum PageLabels {
         return nil
     }
     /// The page number to cite: our marker, else the PDF's own page label, else the page's position.
+    /// A saved web page has none: "".
     static func label(of page: PDFPage, index: Int) -> String {
-        marked(page) ?? page.label.flatMap { $0.isEmpty ? nil : $0 } ?? String(index + 1)
+        if WebCapture.isCapture(page.document) { return "" }
+        return marked(page) ?? page.label.flatMap { $0.isEmpty ? nil : $0 } ?? String(index + 1)
     }
     static func isPhotoPage(_ page: PDFPage) -> Bool {
         page.annotations.contains { ($0.contents ?? "").hasPrefix(BookPages.photoMarkerPrefix) }

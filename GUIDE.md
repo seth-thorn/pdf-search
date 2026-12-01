@@ -64,6 +64,8 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 
 All of them use one plain bibliography file, `library.bib`.
 
+**Web pages:** press **⌘L** (or **+ ▸ Add Web Page**) and paste the address. The article is saved as a clean PDF, like Safari's Reader, and the card shows the title, author, site and date it found. Check them and click **Add to Library**. A web page has no page numbers, so quotes from it are cited `[@key]`.
+
 ---
 
 ## 6. Add pages from a paper book

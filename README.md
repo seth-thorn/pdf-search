@@ -40,6 +40,7 @@ A small, native Mac app for reading and citing research PDFs: full-text search a
 <img src="dist/icon.png" width="96" align="right" alt="">
 
 - **Add papers and books in one step.** Drop a PDF on the window: PDF Search finds its DOI (or arXiv ID, ISBN, or title), fetches the citation details from doi.org / Crossref / Open Library, shows them on a card to check, then files the PDF as `~/Papers/Library/<key>.pdf` and adds it to `library.bib`. Drop a folder or more than three PDFs and the details are found in the background, with no cards; a result is kept only if its title appears in the PDF. Books without a PDF: type the ISBN.
+- **Add a web page.** **+ → Add Web Page** (⌘L) and paste its address. PDF Search opens the page out of sight, keeps just the article (with Mozilla's Readability, the code behind Firefox's Reader View), and saves it as a clean PDF with the citation details it finds on the page: title, author, site, date and the address. It's then filed, searched, highlighted and cited like any paper. A web page has no page numbers, so its quotes are cited `[@key]`, with no page. Pages behind a sign-in can't be reached this way: export them from your browser as a PDF and drag that in.
 - **Book pages from photos.** Put photos of pages in `Papers/Book Photos`. PDF Search crops them, reads them with Apple's text recognition on your Mac, finds the book by the ISBN on its copyright page (or the title at the top of its pages), and builds one searchable PDF per book, in page order, cited by the printed page numbers. A yellow streak in the margin beside underlined lines becomes a highlight, and words you've put in big pen parentheses become #tags. Add one book at a time, or start each book's photos with its copyright page.
 - **Search everything.** Every word of every PDF in your `~/Papers` folder, as you type, with snippets and page counts. Separate words must all be in the PDF, anywhere in it (`accessible design`); put an exact phrase in quotes (`"accessible design"`). Capitals and accents are ignored. Search one folder or all of them.
 - **See them.** Each result shows a thumbnail of the PDF's first page; books show their real cover, from Open Library or Google Books.
@@ -61,7 +62,7 @@ A small, native Mac app for reading and citing research PDFs: full-text search a
 - **Linking and tags:** **Open in Obsidian** (⌥⌘O) jumps to a paper's note. **Copy Citation ▸ [[@key]]** links a paper from any note (e.g. a project note). **#tags** in your highlight notes show up in Obsidian's Tags panel.
 - **No Obsidian?** Everything still works: notes go to `~/Papers/Notes` and `library.bib` to `~/Papers`, as plain Markdown and BibTeX for any app.
 
-It's one Swift file (SwiftUI + PDFKit + SQLite full-text search) with no dependencies. Requires macOS 13 or later.
+It's one Swift file (SwiftUI + PDFKit + SQLite full-text search). The only other code is Mozilla's Readability.js (in `Readability/`, Apache 2.0), used unchanged for web pages. Requires macOS 13 or later.
 
 ## Build it
 
@@ -117,6 +118,7 @@ PDF Search indexes `~/Papers` automatically. Each folder inside it can be search
 | H | highlight the selected text (a note box opens beside it), also ⌃⌘H |
 | ⇧⌘C / ⌥⇧⌘C | copy `[@key]` / `\cite{key}` for the open paper |
 | ⌘O / ⇧⌘O | add a paper (PDF) / add a book or chapter (ISBN) |
+| ⌘L | add a web page (paste its address) |
 | ⌘R | rescan folders |
 | ⌘0 | zoom to fit |
 | ⌥⌘O | open the paper's Markdown note (in Obsidian if you use it; created if needed) |
@@ -138,6 +140,7 @@ More detail is in **[PDF Search Guide.pdf](dist/PDF%20Search%20Guide.pdf)**. To 
 | `Info.plist`, `AppIcon.icns` | app bundle metadata and icon |
 | `build.sh`, `Build PDF Search.command` | build and install the app |
 | `make-package.sh` | makes a shareable `.dmg` (universal app + guide + source) on your Desktop |
+| `Readability/` | Mozilla Readability.js and its licence, copied into the app for Add Web Page |
 | `tools/` | one-time Zotero import |
 | `dist/` | the guide PDF, developer notes and read-me used by the `.dmg` |
 | `test-pdfs/` | three tiny PDFs for testing |
