@@ -107,7 +107,7 @@ Click **README** at the bottom of the results list (or **Help ▸ PDF Search REA
 
 **Adding papers:** drag a PDF onto the window. PDF Search finds its DOI, ISBN or title, fetches the citation details, shows them on a card to check, then files the PDF as `Papers/Library/<key>.pdf`.
 
-**Adding lots of papers:** drag a folder, or more than three PDFs. The details are found in the background, with no cards, and a folder's PDFs stay where they are. If a PDF's details can't be confirmed, it stays searchable; right-click it ▸ **Look Up Citation Details…**
+**Adding lots of papers:** drag a folder, or more than three PDFs. The details are found in the background, with no cards, and a folder's PDFs stay where they are. Loose PDFs are copied into `Papers/Library` once their details are found, and from then on only that copy shows; your original isn't touched. If a PDF's details can't be confirmed, it stays searchable; right-click it ▸ **Look Up Citation Details…**
 
 **What's new in your library?** **Search in ▸ Recently Added** (⇧⌘D) lists it, newest first.
 

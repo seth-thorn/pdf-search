@@ -2511,6 +2511,9 @@ final class Library: ObservableObject {
                 try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
                 if src.path != d {
                     if move { try fm.moveItem(atPath: src.path, toPath: d) } else { try fm.copyItem(atPath: src.path, toPath: d) }
+                    // the copy in Papers/Library is the one you search and read; your original is left where it was
+                    // but forgotten, so a dropped PDF doesn't show twice (a moved one is dropped by the next refresh)
+                    if !move { let original = src.path; writeQ.async { self.writer.exclude(original) } }
                 }
             } catch {
                 let alert = NSAlert()
@@ -2572,6 +2575,7 @@ final class Library: ObservableObject {
             for f in self.writer.folders() where !fm.fileExists(atPath: f) && !Library.onUnpluggedVolume(f) {
                 self.writer.removeFolder(f)
             }
+            self.forgetFiledOriginals()
             var urls: [URL] = []
             for (path, k) in self.writer.knownFiles() {
                 if fm.fileExists(atPath: path) {
@@ -2585,6 +2589,29 @@ final class Library: ObservableObject {
             }
             self.index(urls)
             if self.syncOwnNotes() { DispatchQueue.main.async { self.runSearchNow() } }
+        }
+    }
+
+    /// Runs on writeQ. A PDF added on its own (not inside a folder you search) whose exact copy is now in
+    /// Papers/Library is forgotten, so only the Library copy shows. Before 2.12.1 a batch of dropped PDFs was
+    /// indexed where it lay and then copied into Library, leaving both in the list; this tidies those up.
+    private func forgetFiledOriginals() {
+        let fm = FileManager.default
+        let folders = writer.folders()
+        let loose = writer.knownFiles().filter { f in
+            !folders.contains { f.key == $0 || f.key.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") } && fm.fileExists(atPath: f.key)
+        }
+        guard !loose.isEmpty else { return }
+        let dir = Paths.libraryFolder
+        var bySize: [Int: [String]] = [:]
+        for name in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where name.lowercased().hasSuffix(".pdf") && !name.hasPrefix(".") {
+            let p = dir + "/" + name
+            if let n = ((try? fm.attributesOfItem(atPath: p))?[.size] as? NSNumber)?.intValue { bySize[n, default: []].append(p) }
+        }
+        for (path, _) in loose {
+            guard let n = ((try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue, n > 0,
+                  let same = bySize[n] else { continue }
+            if same.contains(where: { $0 != path && fm.contentsEqual(atPath: $0, andPath: path) }) { writer.exclude(path) }
         }
     }
 
@@ -7331,7 +7358,7 @@ extension Library {
 
     /// Finds citation details for imported PDFs in the background, with no cards. Only details that match the PDF
     /// are kept; anything else stays searchable with no entry. `inPlace` leaves files where they are (a folder you
-    /// added); otherwise each is copied into Papers/Library and your original stays put.
+    /// added); otherwise each is copied into Papers/Library, and your original stays put but is no longer searched.
     func lookUpDetails(_ urls: [URL], inPlace: Bool) {
         let before = photoTask
         photoTask = Task { @MainActor in
