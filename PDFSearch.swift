@@ -76,6 +76,10 @@ struct PDFSearchApp: App {
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 Button("Show Recently Added") { lib.scope = Library.addedScope }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
+                Button("Show Bookmarked") { lib.scope = Library.bookmarksScope }
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                Button("Bookmark This Paper (or Remove Bookmark)") { lib.bookmarkRequest += 1 }
+                    .keyboardShortcut("d")
                 Button("Highlight Selection (or press H)") { lib.noteRequest += 1 }
                     .keyboardShortcut("h", modifiers: [.command, .control])
                 Divider()
@@ -340,6 +344,7 @@ struct ContentView: View {
         }
         .onChange(of: lib.findRequest) { _ in openFind() }
         .onChange(of: lib.citeRequest) { _ in cite(.pandoc) }
+        .onChange(of: lib.bookmarkRequest) { _ in toggleBookmark() }
         .onChange(of: lib.noteRequest) { _ in
             showMargin = true
             viewer.highlightAndComment(.interesting)
@@ -380,6 +385,7 @@ struct ContentView: View {
         if inMyNotes { return "Search your notes" }
         if inRecent { return "Search recently edited papers" }
         if inAdded { return "Search recently added papers" }
+        if inBookmarks { return "Search bookmarked papers" }
         if let s = lib.scope, let f = lib.folders.first(where: { $0.path == s }) { return "Search \(f.name)" }
         return "Search everything"
     }
@@ -387,6 +393,7 @@ struct ContentView: View {
     var inMyNotes: Bool { lib.scope == Library.myNotesScope }
     var inRecent: Bool { lib.scope == Library.recentScope }
     var inAdded: Bool { lib.scope == Library.addedScope }
+    var inBookmarks: Bool { lib.scope == Library.bookmarksScope }
 
     /// the entry behind the first selected result
     func entryFor(_ ids: Set<Int>) -> BibEntry? {
@@ -401,6 +408,7 @@ struct ContentView: View {
                 Label("My Notes", systemImage: "highlighter").tag(Optional(Library.myNotesScope))
                 Label("Recently Edited", systemImage: "clock").tag(Optional(Library.recentScope))
                 Label("Recently Added", systemImage: "plus.circle").tag(Optional(Library.addedScope))
+                Label("Bookmarked (\(lib.bookmarks.count))", systemImage: "bookmark").tag(Optional(Library.bookmarksScope))
                 Divider()
                 ForEach(lib.folders) { f in
                     Text(verbatim: String(repeating: "\u{2003}", count: f.depth) + "\(f.name)  (\(f.count))")
@@ -409,6 +417,9 @@ struct ContentView: View {
             }
             .pickerStyle(.menu)
             Menu {
+                if inBookmarks {
+                    Button(Marginalia.notesInVault ? "Open Bookmarks in Obsidian" : "Open Bookmarks Note") { lib.openBookmarksNote() }
+                }
                 if inMyNotes {
                     Button("Show Notes Folder in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Paths.notesFolder)])
@@ -429,7 +440,7 @@ struct ContentView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .disabled(lib.scope == nil || inRecent || inAdded)
-            .help("Folder or notes options")
+            .help("Folder, notes or bookmarks options")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -445,9 +456,17 @@ struct ContentView: View {
                 emptyState
             } else {
                 List(lib.results, selection: $selection) { hit in
-                    HitRow(hit: hit)
+                    HitRow(hit: hit, bookmarked: lib.isBookmarked(hit)) {
+                        lib.toggleBookmark(entry: hit.entry, path: hit.path.isEmpty ? nil : hit.path)
+                    }
                 }
                 .contextMenu(forSelectionType: Int.self) { ids in
+                    if let h = hitFor(ids), !(h.path.isEmpty && h.entry == nil) {
+                        Button(lib.isBookmarked(h) ? "Remove Bookmark" : "Bookmark") {
+                            lib.toggleBookmark(entry: h.entry, path: h.path.isEmpty ? nil : h.path)
+                        }
+                        Divider()
+                    }
                     if let h = hitFor(ids), let n = h.note, !n.quoteText.isEmpty {
                         Button("Copy Quote with Citation") {
                             lib.copyQuote(n.quoteText, pageLabel: n.pageLabel, entry: h.entry, path: h.path.isEmpty ? nil : h.path)
@@ -731,6 +750,12 @@ struct ContentView: View {
         else if let p = viewer.path { lib.cite(entry: lib.bib.entry(forPath: p), path: p, style: style) }
     }
 
+    /// ⌘D: bookmark the paper being read (or take its bookmark off)
+    func toggleBookmark() {
+        if let e = entryOnly { lib.toggleBookmark(entry: e, path: nil) }
+        else if let p = viewer.path { lib.toggleBookmark(entry: lib.bib.entry(forPath: p), path: p) }
+    }
+
     func hitFor(_ ids: Set<Int>) -> Hit? {
         guard let id = ids.first else { return nil }
         return lib.results.first(where: { $0.id == id })
@@ -777,6 +802,10 @@ struct ContentView: View {
 
 struct HitRow: View {
     let hit: Hit
+    var bookmarked = false
+    /// clicking the bookmark under the picture
+    var onBookmark: (() -> Void)? = nil
+    @State private var hovering = false
     /// a picture for entries without a PDF
     private var symbol: String {
         if !hit.path.isEmpty { return "doc" }
@@ -789,12 +818,28 @@ struct HitRow: View {
     }
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Thumb(path: hit.path, isbn: hit.entry.flatMap { $0.type == "book" || hit.path.isEmpty ? Thumbnails.isbns($0.fields["isbn"]) : nil },
-                  symbol: symbol,
-                  book: hit.path.isEmpty ? nil : hit.entry.flatMap { $0.type == "book" ? $0.title + "|" + ($0.people.first.map(BibEntry.lastName) ?? "") : nil })
-                .padding(.top, 2)
+            VStack(spacing: 3) {
+                Thumb(path: hit.path, isbn: hit.entry.flatMap { $0.type == "book" || hit.path.isEmpty ? Thumbnails.isbns($0.fields["isbn"]) : nil },
+                      symbol: symbol,
+                      book: hit.path.isEmpty ? nil : hit.entry.flatMap { $0.type == "book" ? $0.title + "|" + ($0.people.first.map(BibEntry.lastName) ?? "") : nil })
+                    .padding(.top, 2)
+                if let toggle = onBookmark, !(hit.path.isEmpty && hit.entry == nil) {
+                    // filled = bookmarked; the outline shows only on the row under the pointer, to keep the list quiet
+                    Button(action: toggle) {
+                        Image(systemName: bookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 12))
+                            .foregroundStyle(bookmarked ? HierarchicalShapeStyle.primary : HierarchicalShapeStyle.secondary)
+                            .frame(width: 36, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .opacity(bookmarked || hovering ? 1 : 0)
+                    .help(bookmarked ? "Remove bookmark (⌘D)" : "Bookmark this paper (⌘D)")
+                }
+            }
             details
         }
+        .onHover { hovering = $0 }
     }
     var details: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -868,7 +913,9 @@ struct ReadmeCard: View {
         ("Add book pages",
          "Put photos of book pages in the Book Photos folder (File ▸ Open Book Photos Folder), and PDF Search takes them by itself. They become a searchable PDF of the book, in page order. Add one book at a time, or start each book’s photos with its copyright page. A new book always needs its copyright page."),
         ("Find",
-         "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), or Recently Edited (papers you’ve worked on)."),
+         "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), Recently Edited (papers you’ve worked on), or Bookmarked."),
+        ("Bookmark",
+         "Click the bookmark under a paper’s picture, or press ⌘D while reading it, to keep the papers for what you’re writing together. Search in ▸ Bookmarked (⇧⌘B) lists them. They’re kept as links in Bookmarks.md in your Obsidian vault; click again, or delete the line there, to remove one."),
         ("Read",
          "Click a result. Your search words are marked in orange; ⌘G jumps to the next one."),
         ("Highlight",
@@ -1373,6 +1420,718 @@ enum HighlightLevel: String, CaseIterable, Identifiable {
 }
 
 /// PDFView with "Highlight" / "Remove Highlight" in its right-click menu.
+/// Keeps a selection dragged within one column to that column. In some PDFs (scans especially) the hidden text runs
+/// wider than the print, so a line of the left column reaches into the right one and the Mac joins them into one line;
+/// a drag down the left column then picks up the right column too. The columns are found from the page's ink, which
+/// is right even when the hidden text isn't, and each line's text is told apart by where it starts.
+enum ColumnGuard {
+    /// Columns from a count of dark pixels in each column of pixels: ink separated by white gaps at least `minGap` wide.
+    /// A few specks in a gap don't count. Narrower than `minWidth` (a rule, a mark) isn't a column.
+    static func columns(dark: [Int], rows: Int, minGap: Int, minWidth: Int) -> [ClosedRange<Int>] {
+        let noise = max(1, rows / 100)
+        var runs: [ClosedRange<Int>] = []
+        var x = 0
+        while x < dark.count {
+            guard dark[x] > noise else { x += 1; continue }
+            var e = x
+            while e + 1 < dark.count && dark[e + 1] > noise { e += 1 }
+            if let last = runs.last, x - last.upperBound - 1 < minGap { runs[runs.count - 1] = last.lowerBound...e }
+            else { runs.append(x...e) }
+            x = e + 1
+        }
+        return runs.filter { $0.count >= minWidth }
+    }
+
+    /// Which selected words to keep. Words run in the Mac's reading order; a new piece of text starts at a new line,
+    /// or where a word starts back over the word before it (the next column's part of a joined line). Each piece
+    /// belongs to the column it starts in (where a line starts is right, even when the hidden text runs too wide).
+    static func keep(_ words: [(minX: CGFloat, maxX: CGFloat, y: CGFloat, h: CGFloat)], column: (CGFloat) -> Int, keepColumn: Int) -> [Bool] {
+        var out: [Bool] = []
+        var pieceColumn: Int? = nil
+        var last: (minX: CGFloat, maxX: CGFloat, y: CGFloat, h: CGFloat)? = nil
+        for w in words {
+            guard w.h > 0 else { out.append(pieceColumn == keepColumn); continue }
+            if let l = last {
+                let newLine = abs(w.y - l.y) > max(l.h, w.h) * 0.5
+                let startsBack = w.minX < l.maxX - max(3, min(l.h, w.h) * 0.5)
+                if newLine || startsBack { pieceColumn = nil }
+            }
+            if pieceColumn == nil { pieceColumn = column(w.minX) }
+            out.append(pieceColumn == keepColumn)
+            last = w
+        }
+        return out
+    }
+
+    /// the last page drawn, so each drag on the same page doesn't draw it again
+    private static var drawn: (page: PDFPage, box: CGRect, width: Int, height: Int, row: Int, pixels: [UInt8])?
+
+    /// The page's columns (as x ranges on the page) over a band of it, from its ink.
+    static func inkColumns(_ page: PDFPage, band: ClosedRange<CGFloat>) -> [ClosedRange<CGFloat>] {
+        guard page.rotation % 360 == 0 else { return [] }
+        if drawn?.page != page {
+            let box = page.bounds(for: .mediaBox)
+            let w = Int(box.width.rounded(.up)), h = Int(box.height.rounded(.up))
+            guard w > 50, h > 50, w <= 4000, h <= 4000,
+                  let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return [] }
+            ctx.setFillColor(gray: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            page.draw(with: .mediaBox, to: ctx)
+            guard let data = ctx.data else { return [] }
+            let row = ctx.bytesPerRow
+            let px = Array(UnsafeBufferPointer(start: data.bindMemory(to: UInt8.self, capacity: row * h), count: row * h))
+            drawn = (page, box, w, h, row, px)
+        }
+        guard let d = drawn else { return [] }
+        // rows of pixels run from the top of the page; page y counts up from the bottom
+        let top = max(0, min(d.height - 1, d.height - 1 - Int(band.upperBound - d.box.minY)))
+        let bottom = max(0, min(d.height - 1, d.height - 1 - Int(band.lowerBound - d.box.minY)))
+        guard bottom > top else { return [] }
+        var dark = [Int](repeating: 0, count: d.width)
+        for y in top...bottom {
+            let base = y * d.row
+            for x in 0..<d.width where d.pixels[base + x] < 128 { dark[x] += 1 }
+        }
+        return columns(dark: dark, rows: bottom - top + 1, minGap: 8, minWidth: 60)
+            .map { (CGFloat($0.lowerBound) + d.box.minX)...(CGFloat($0.upperBound + 1) + d.box.minX) }
+    }
+
+    /// A drag from `a` to `b` on one page, both in the same column: the selection without text from other columns,
+    /// that column's edges, and the quote. nil when there's nothing to take out (or the drag crossed columns).
+    static func cut(_ sel: PDFSelection, on page: PDFPage, from a: NSPoint, to b: NSPoint)
+        -> (selection: PDFSelection, edges: ClosedRange<CGFloat>, quote: String)? {
+        guard sel.pages.count == 1, sel.pages.first == page, let doc = page.document else { return nil }
+        let sb = sel.bounds(for: page)
+        guard sb.height > 0 else { return nil }
+        // a band at least 120 pt tall, so gaps between words never look like a gap between columns
+        let half = max(sb.height / 2 + 12, 60)
+        let cols = inkColumns(page, band: (sb.midY - half)...(sb.midY + half))
+        guard cols.count >= 2 else { return nil }
+        func column(_ x: CGFloat) -> Int { cols.lastIndex { $0.lowerBound <= x + 3 } ?? 0 }
+        let mine = column(a.x)
+        guard column(b.x) == mine else { return nil }
+        var idx: [Int] = []
+        for r in 0..<sel.numberOfTextRanges(on: page) {
+            let range = sel.range(at: r, on: page)
+            guard range.location != NSNotFound, range.length > 0 else { continue }
+            idx += Array(range.location..<(range.location + range.length))
+        }
+        let text = (page.string ?? "") as NSString
+        guard !idx.isEmpty, idx.last! < text.length else { return nil }
+        let blank = idx.map { text.substring(with: NSRange(location: $0, length: 1)).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // the selected words, placed by PDFKit's own selection of each (in such files characterBounds(at:) can be out of
+        // step with the page's text, so it isn't used)
+        var words: [(first: Int, last: Int)] = []   // positions in idx
+        var k = 0
+        while k < idx.count {
+            if blank[k] { k += 1; continue }
+            var e = k
+            while e + 1 < idx.count && !blank[e + 1] && idx[e + 1] == idx[e] + 1 { e += 1 }
+            words.append((k, e))
+            k = e + 1
+        }
+        let boxes = words.map { w -> (minX: CGFloat, maxX: CGFloat, y: CGFloat, h: CGFloat) in
+            let r = page.selection(for: NSRange(location: idx[w.first], length: idx[w.last] - idx[w.first] + 1))?.bounds(for: page) ?? .zero
+            return (r.minX, r.maxX, r.midY, r.height)
+        }
+        let keepWord = ColumnGuard.keep(boxes, column: column, keepColumn: mine)
+        // each character goes with its word; a space goes with the word before it
+        var kept = [Bool](repeating: false, count: idx.count)
+        var previous = false
+        var w = 0
+        for i in 0..<idx.count {
+            while w < words.count && words[w].last < i { w += 1 }
+            if w < words.count && words[w].first <= i { previous = keepWord[w] }
+            kept[i] = previous
+        }
+        // hidden text running well past the printed column: it can't be trusted for the quote either
+        let overruns = zip(boxes, keepWord).contains { $1 && $0.maxX > cols[mine].upperBound + 8 }
+        guard kept.contains(true), kept.contains(false) || overruns else { return nil }
+        let out = PDFSelection(document: doc)
+        var pieces: [String] = []
+        var i = 0
+        while i < idx.count {
+            guard kept[i] else { i += 1; continue }
+            var j = i
+            while j + 1 < idx.count && kept[j + 1] && idx[j + 1] == idx[j] + 1 { j += 1 }
+            let range = NSRange(location: idx[i], length: idx[j] - idx[i] + 1)
+            if let s = page.selection(for: range) { out.add(s) }
+            pieces.append(text.substring(with: range))
+            i = j + 1
+        }
+        var quote = pieces.joined(separator: " ").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        // re-join words hyphenated across lines ("compo- sition"), as quotes read from a page are
+        if let re = try? NSRegularExpression(pattern: "([a-z])- ([a-z])") {
+            quote = re.stringByReplacingMatches(in: quote, range: NSRange(quote.startIndex..., in: quote), withTemplate: "$1$2")
+        }
+        return (out, cols[mine], quote)
+    }
+
+    /// The words printed between `a` and `b` in one column, read from the page's picture with Apple's text
+    /// recognition. In such PDFs the hidden text sits in the wrong place, so it can't say where a passage starts and
+    /// ends ("They" came out as "ey", "the day's lesson." as "th").
+    static func printedText(on page: PDFPage, column: ClosedRange<CGFloat>, from a: NSPoint, to b: NSPoint) -> String? {
+        let sameLine = abs(a.y - b.y) < 6
+        let (s, e) = sameLine ? (a.x <= b.x ? (a, b) : (b, a)) : (a.y > b.y ? (a, b) : (b, a))
+        let box = page.bounds(for: .mediaBox)
+        let region = CGRect(x: column.lowerBound - 4, y: e.y - 30, width: column.upperBound - column.lowerBound + 8,
+                            height: s.y - e.y + 60).intersection(box)
+        guard page.rotation % 360 == 0, region.width > 20, region.height > 8 else { return nil }
+        let scale: CGFloat = 3
+        let w = Int(region.width * scale), h = Int(region.height * scale)
+        guard w > 0, h > 0, w < 8000, h < 8000,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return nil }
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -(region.minX - box.minX), y: -(region.minY - box.minY))
+        page.draw(with: .mediaBox, to: ctx)
+        guard let picture = ctx.makeImage() else { return nil }
+        // Vision's boxes are fractions of the picture, from its bottom left: back to page coordinates
+        func place(_ r: CGRect) -> CGRect {
+            CGRect(x: region.minX + r.minX * region.width, y: region.minY + r.minY * region.height,
+                   width: r.width * region.width, height: r.height * region.height)
+        }
+        let words = BookPhotos.recognise(CIImage(cgImage: picture)).flatMap { $0.words.map { (text: $0.text, box: place($0.box)) } }
+        return passage(words, from: s, to: e)
+    }
+
+    /// From words read off the page: those from the one at `s` (top left) to the one at `e`, line by line.
+    /// A drop cap (a big first letter beside the first lines) is joined to the word it begins.
+    static func passage(_ found: [(text: String, box: CGRect)], from s: NSPoint, to e: NSPoint) -> String? {
+        let all = found.filter { !$0.text.isEmpty && $0.box.height > 0 }
+        guard !all.isEmpty else { return nil }
+        let heights = all.map { $0.box.height }.sorted()
+        let typical = heights[heights.count / 2]
+        let isCap = { (w: (text: String, box: CGRect)) in w.box.height > typical * 1.8 && w.text.count <= 2 }
+        let caps = all.filter(isCap)
+        var rows: [[(text: String, box: CGRect)]] = []
+        for w in all.filter({ !isCap($0) }).sorted(by: { $0.box.midY > $1.box.midY }) {
+            if let i = rows.firstIndex(where: { abs($0[0].box.midY - w.box.midY) < typical * 0.5 }) { rows[i].append(w) }
+            else { rows.append([w]) }
+        }
+        rows = rows.map { $0.sorted { $0.box.minX < $1.box.minX } }
+        guard !rows.isEmpty else { return nil }
+        func row(at p: NSPoint) -> Int {
+            rows.indices.min { abs(rows[$0][0].box.midY - p.y) < abs(rows[$1][0].box.midY - p.y) } ?? 0
+        }
+        let r0 = row(at: s), r1 = row(at: e)
+        guard r0 <= r1 else { return nil }
+        var out: [String] = []
+        for r in r0...r1 {
+            for (i, w) in rows[r].enumerated() {
+                if r == r0 && w.box.maxX <= s.x { continue }
+                if r == r1 && w.box.minX >= e.x { continue }
+                var t = w.text
+                if i == 0, let cap = caps.first(where: { $0.box.maxX <= w.box.minX + 8 && $0.box.minY <= w.box.midY && $0.box.maxY >= w.box.midY }) {
+                    t = cap.text + t
+                }
+                out.append(t)
+            }
+        }
+        return out.isEmpty ? nil : out.joined(separator: " ")
+    }
+}
+
+/// One word of a scanned page as printed: its text and where it is on the page (page points, y up).
+struct ScanWord { let text: String; let box: CGRect }
+/// One printed line: its words left to right.
+struct ScanLine { let words: [ScanWord]; let box: CGRect }
+/// Where a selection runs on a scanned page: for each line, its first and last word.
+struct ScanSpan { let line: Int; let first: Int; let last: Int }
+
+/// A scanned page read from its picture with Apple's text recognition: the printed lines in reading order.
+final class ScanPage {
+    let lines: [ScanLine]
+    /// drop caps (a big first letter beside the first line of a paragraph)
+    let caps: [ScanWord]
+    /// a typical word's height
+    let typical: CGFloat
+    /// a typical distance from one line to the next
+    let pitch: CGFloat
+    /// true when the PDF's own hidden text doesn't sit on the print (or there is none): then selecting and
+    /// highlighting on this page go by `lines`
+    let takeOver: Bool
+    /// how many sampled words the hidden text has in the right place, of how many tried (for the log)
+    let matched: Int, checked: Int
+    init(lines: [ScanLine], caps: [ScanWord], typical: CGFloat, pitch: CGFloat, takeOver: Bool, matched: Int, checked: Int) {
+        self.lines = lines; self.caps = caps; self.typical = typical; self.pitch = pitch
+        self.takeOver = takeOver; self.matched = matched; self.checked = checked
+    }
+}
+
+/// A selection made on a scanned page from its printed words.
+struct ScanSelection {
+    let page: PDFPage
+    let scan: ScanPage
+    let spans: [ScanSpan]
+    let rects: [CGRect]
+    let quote: String
+}
+
+/// Selecting and highlighting on scanned pages whose hidden text is in the wrong place.
+/// In some scans (JSTOR's, for one) the invisible text runs wider than the print, so the Mac selects words other than
+/// the ones under the pointer, joins lines of two columns, and puts highlights on the wrong words. On such pages the
+/// app reads the page's picture itself and selects the printed words: the blue, the yellow and the quote all come
+/// from where the words really are. Pages whose hidden text is right are left to the Mac, as before.
+enum ScanText {
+    // MARK: reading a page
+
+    /// The biggest picture drawn on a page, in pixels (0 if none). Scans are one big picture per page.
+    static func biggestImage(in dict: CGPDFDictionaryRef, depth: Int) -> Int {
+        var res: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(dict, "Resources", &res), let r = res else { return 0 }
+        var xo: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(r, "XObject", &xo), let x = xo else { return 0 }
+        var best = 0
+        CGPDFDictionaryApplyBlock(x, { _, obj, _ in
+            var stream: CGPDFStreamRef?
+            guard CGPDFObjectGetValue(obj, .stream, &stream), let s = stream, let sd = CGPDFStreamGetDictionary(s) else { return true }
+            var sub: UnsafePointer<Int8>?
+            guard CGPDFDictionaryGetName(sd, "Subtype", &sub), let name = sub else { return true }
+            let kind = String(cString: name)
+            if kind == "Image" {
+                var w: CGPDFInteger = 0, h: CGPDFInteger = 0
+                if CGPDFDictionaryGetInteger(sd, "Width", &w), CGPDFDictionaryGetInteger(sd, "Height", &h) {
+                    best = max(best, Int(w) * Int(h))
+                }
+            } else if kind == "Form", depth < 2 {
+                best = max(best, ScanText.biggestImage(in: sd, depth: depth + 1))
+            }
+            return true
+        }, nil)
+        return best
+    }
+
+    /// Worth reading from its picture: a page with a big picture on it, or with (almost) no text.
+    static func mayBeScanned(_ page: PDFPage) -> Bool {
+        if (page.string ?? "").filter({ !$0.isWhitespace }).count < 20 { return true }
+        guard let dict = page.pageRef?.dictionary else { return false }
+        return biggestImage(in: dict, depth: 0) >= 1_500_000
+    }
+
+    /// Letters and digits only, lower case, for comparing words read two ways.
+    static func plain(_ s: String) -> String {
+        String(s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map { Character($0) })
+    }
+
+    /// The longest run of letters two strings share.
+    static func shared(_ a: String, _ b: String) -> Int {
+        let x = Array(a), y = Array(b)
+        guard !x.isEmpty, !y.isEmpty else { return 0 }
+        var best = 0
+        var prev = [Int](repeating: 0, count: y.count + 1)
+        for i in 1...x.count {
+            var cur = [Int](repeating: 0, count: y.count + 1)
+            for j in 1...y.count where x[i - 1] == y[j - 1] {
+                cur[j] = prev[j - 1] + 1
+                best = max(best, cur[j])
+            }
+            prev = cur
+        }
+        return best
+    }
+
+    /// The page drawn in grey, for finding ink.
+    struct Ink {
+        let pixels: [UInt8]
+        let width: Int, height: Int, row: Int
+        let scale: CGFloat
+        let box: CGRect
+        /// pixel column / row of a page point (rows run from the top)
+        func px(_ x: CGFloat) -> Int { Int(((x - box.minX) * scale).rounded(.down)) }
+        func py(_ y: CGFloat) -> Int { height - 1 - Int(((y - box.minY) * scale).rounded(.down)) }
+        func x(_ px: Int) -> CGFloat { box.minX + CGFloat(px) / scale }
+        func y(_ py: Int) -> CGFloat { box.minY + CGFloat(height - 1 - py) / scale }
+        func dark(_ c: Int, _ r: Int) -> Bool { c >= 0 && r >= 0 && c < width && r < height && pixels[r * row + c] < 128 }
+        /// the box around the ink inside a page rectangle, if any
+        func inkBox(in rect: CGRect) -> CGRect? {
+            let c0 = max(0, px(rect.minX)), c1 = min(width - 1, px(rect.maxX))
+            let r0 = max(0, py(rect.maxY)), r1 = min(height - 1, py(rect.minY))
+            guard c1 > c0, r1 > r0 else { return nil }
+            var minC = Int.max, maxC = -1, minR = Int.max, maxR = -1
+            for r in r0...r1 {
+                let base = r * row
+                for c in c0...c1 where pixels[base + c] < 128 {
+                    minC = min(minC, c); maxC = max(maxC, c); minR = min(minR, r); maxR = max(maxR, r)
+                }
+            }
+            guard maxC >= 0 else { return nil }
+            return CGRect(x: x(minC), y: y(maxR), width: CGFloat(maxC - minC + 1) / scale, height: CGFloat(maxR - minR + 1) / scale)
+        }
+    }
+
+    /// Fits each word's box to its ink: runs of ink along the line, split at gaps as wide as a space. A run goes to the
+    /// word whose box holds most of it; words given no run keep the box text recognition gave them.
+    static func snap(_ words: [ScanWord], _ ink: Ink) -> [ScanWord] {
+        guard let first = words.first else { return words }
+        let line = words.dropFirst().reduce(first.box) { $0.union($1.box) }
+        let c0 = max(0, ink.px(line.minX - 4)), c1 = min(ink.width - 1, ink.px(line.maxX + 4))
+        let r0 = max(0, ink.py(line.maxY)), r1 = min(ink.height - 1, ink.py(line.minY))
+        guard c1 > c0, r1 > r0 else { return words }
+        var inked = [Bool](repeating: false, count: c1 - c0 + 1)
+        for c in c0...c1 {
+            for r in r0...r1 where ink.pixels[r * ink.row + c] < 128 { inked[c - c0] = true; break }
+        }
+        let gap = max(2, Int(line.height * 0.15 * ink.scale))
+        var runs: [(CGFloat, CGFloat)] = []
+        var start: Int? = nil, last = 0
+        for i in 0..<inked.count where inked[i] {
+            if let s = start, i - last > gap { runs.append((ink.x(c0 + s), ink.x(c0 + last + 1))); start = i }
+            else if start == nil { start = i }
+            last = i
+        }
+        if let s = start { runs.append((ink.x(c0 + s), ink.x(c0 + last + 1))) }
+        return words.map { w in
+            var lo = CGFloat.greatestFiniteMagnitude, hi = -CGFloat.greatestFiniteMagnitude
+            for (a, b) in runs {
+                let inside = min(b, w.box.maxX) - max(a, w.box.minX)
+                if inside >= (b - a) * 0.6 { lo = min(lo, a); hi = max(hi, b) }
+            }
+            guard hi > lo else { return w }
+            return ScanWord(text: w.text, box: CGRect(x: lo, y: w.box.minY, width: hi - lo, height: w.box.height))
+        }
+    }
+
+    /// Lines in reading order from the lines text recognition found. A line that jumps a wide gap (a line of each of two
+    /// columns read as one) is split. Lines are gathered into blocks (lines of one column, one under the next), and
+    /// blocks are read column by column, top to bottom.
+    static func layout(_ raw: [[ScanWord]]) -> (lines: [ScanLine], caps: [ScanWord], typical: CGFloat, pitch: CGFloat) {
+        let all = raw.joined().filter { !$0.text.isEmpty && $0.box.height > 0 }
+        guard !all.isEmpty else { return ([], [], 0, 0) }
+        let heights = all.map { $0.box.height }.sorted()
+        let h = heights[heights.count / 2]
+        let isCap = { (w: ScanWord) in w.box.height > h * 1.8 && w.text.count == 1 && w.text.first?.isLetter == true }
+        let caps = all.filter(isCap)
+        var lines: [ScanLine] = []
+        for l in raw {
+            let ws = l.filter { !$0.text.isEmpty && $0.box.height > 0 && !isCap($0) }.sorted { $0.box.minX < $1.box.minX }
+            var cur: [ScanWord] = []
+            func close() {
+                guard let f = cur.first else { return }
+                lines.append(ScanLine(words: cur, box: cur.dropFirst().reduce(f.box) { $0.union($1.box) }))
+                cur = []
+            }
+            for w in ws {
+                if let p = cur.last, w.box.minX - p.box.maxX > max(h * 1.2, 8) { close() }
+                cur.append(w)
+            }
+            close()
+        }
+        lines.sort { $0.box.maxY > $1.box.maxY }
+        func across(_ a: CGRect, _ b: CGRect) -> CGFloat { min(a.maxX, b.maxX) - max(a.minX, b.minX) }
+        var blocks: [[ScanLine]] = []
+        for l in lines {
+            var best: Int? = nil, bestGap = CGFloat.greatestFiniteMagnitude
+            for (i, b) in blocks.enumerated() {
+                guard let last = b.last, across(l.box, last.box) >= 0.5 * min(l.box.width, last.box.width) else { continue }
+                let gap = last.box.minY - l.box.maxY
+                if gap >= -0.5 * h, gap <= 1.6 * h, gap < bestGap { best = i; bestGap = gap }
+            }
+            if let i = best { blocks[i].append(l) } else { blocks.append([l]) }
+        }
+        let boxes = blocks.map { b in b.dropFirst().reduce(b[0].box) { $0.union($1.box) } }
+        let n = blocks.count
+        // a block comes before another below it in the same column, and before any block wholly to its right
+        var after = [[Int]](repeating: [], count: n)
+        var waiting = [Int](repeating: 0, count: n)
+        for i in 0..<n {
+            for j in 0..<n where i != j {
+                let a = boxes[i], b = boxes[j]
+                let ov = across(a, b)
+                let first = ov >= 0.5 * min(a.width, b.width) ? a.midY > b.midY : (ov <= 0 && a.maxX <= b.minX + 5)
+                if first { after[i].append(j); waiting[j] += 1 }
+            }
+        }
+        var order: [Int] = []
+        var done = [Bool](repeating: false, count: n)
+        func rank(_ i: Int) -> (Int, CGFloat) { (Int((boxes[i].minX / 20).rounded()), -boxes[i].maxY) }
+        while order.count < n {
+            var ready = (0..<n).filter { !done[$0] && waiting[$0] == 0 }
+            if ready.isEmpty { ready = (0..<n).filter { !done[$0] } }
+            guard let i = ready.min(by: { rank($0) < rank($1) }) else { break }
+            done[i] = true
+            order.append(i)
+            for j in after[i] { waiting[j] -= 1 }
+        }
+        // line to line, within blocks
+        var steps: [CGFloat] = []
+        for b in blocks where b.count > 1 {
+            for k in 1..<b.count { steps.append(b[k - 1].box.midY - b[k].box.midY) }
+        }
+        steps.sort()
+        let pitch = steps.isEmpty ? h * 1.25 : steps[steps.count / 2]
+        return (order.flatMap { blocks[$0] }, caps, h, pitch)
+    }
+
+    /// A drop cap found from the ink, beside a first line that's set in from the lines under it, read on its own.
+    static func inkCaps(_ lines: [ScanLine], _ h: CGFloat, _ ink: Ink, _ picture: CGImage, known: [ScanWord],
+                        hidden: (CGRect) -> String) -> [ScanWord] {
+        var out: [ScanWord] = []
+        for (i, l) in lines.enumerated() {
+            if known.contains(where: { $0.box.maxX <= l.box.minX + 8 && $0.box.minY <= l.box.maxY && $0.box.maxY >= l.box.minY }) { continue }
+            // nothing just above it in its column (it starts a paragraph)
+            let above = lines.contains { o in
+                o.box.minY > l.box.maxY - 1 && o.box.minY - l.box.maxY < 1.6 * h
+                    && min(o.box.maxX, l.box.maxX) - max(o.box.minX, l.box.minX) > 0.5 * min(o.box.width, l.box.width)
+            }
+            guard !above else { continue }
+            // a line under it starts well to the left
+            let back = lines[(i + 1)..<min(lines.count, i + 5)].first { o in
+                o.box.midY < l.box.midY - 0.5 * h && l.box.minY - o.box.maxY < 4 * h && o.box.maxX > l.box.minX && o.box.minX < l.box.minX - 2 * h
+            }
+            // (text recognition's line boxes are roomy: the line's ink says where its print really stops)
+            guard let under = back, let underInk = ink.inkBox(in: under.box) else { continue }
+            // the cap: ink left of the line, above the line that starts at the margin, and its top may reach over the line
+            let edge = l.box.minX - 0.3 * h
+            let left = CGRect(x: under.box.minX - 2, y: underInk.maxY + 0.5, width: edge - (under.box.minX - 2), height: l.box.maxY + 5 * h - underInk.maxY)
+            guard left.width > h, var blob = ink.inkBox(in: left),
+                  blob.height >= 1.8 * h, blob.width >= 0.4 * h, blob.minY <= l.box.maxY, blob.maxY >= l.box.minY else { continue }
+            let over = CGRect(x: edge, y: l.box.maxY + 0.5, width: 3 * h, height: 5 * h)
+            if let top = ink.inkBox(in: over), top.minX <= blob.maxX + 1.5, top.minY < blob.maxY { blob = blob.union(top) }
+            guard !lines.indices.contains(where: { $0 != i && lines[$0].box.insetBy(dx: 1, dy: lines[$0].box.height * 0.25).intersects(blob) }) else { continue }
+            // the letter alone on white (the line's own words left out)
+            func allowed(_ c: Int, _ r: Int) -> Bool {
+                let x = ink.x(c), y = ink.y(r)
+                return blob.insetBy(dx: -0.5, dy: -0.5).contains(CGPoint(x: x, y: y)) && (x < edge || y > l.box.maxY + 0.5)
+            }
+            let c0 = ink.px(blob.minX) - 1, c1 = ink.px(blob.maxX) + 1, r0 = ink.py(blob.maxY) - 1, r1 = ink.py(blob.minY) + 1
+            let pad = max(8, (r1 - r0) * 3 / 5)
+            let cw = c1 - c0 + 1 + 2 * pad, ch = r1 - r0 + 1 + 2 * pad
+            guard cw > 4, ch > 4, cw < 2000, ch < 2000 else { continue }
+            var letter = [UInt8](repeating: 255, count: cw * ch)
+            for r in r0...r1 {
+                for c in c0...c1 where ink.dark(c, r) && allowed(c, r) {
+                    letter[(r - r0 + pad) * cw + (c - c0 + pad)] = 0
+                }
+            }
+            guard let provider = CGDataProvider(data: Data(letter) as CFData),
+                  let piece = CGImage(width: cw, height: ch, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: cw,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                                      provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            else { continue }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = false
+            try? VNImageRequestHandler(cgImage: piece, options: [:]).perform([request])
+            let read = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Vision may not read a lone letter: then the PDF's own hidden text, whose lines start in the right place
+            var letter1 = read
+            if !((1...2).contains(read.count) && read.allSatisfy({ $0.isLetter })) {
+                let under = hidden(blob).trimmingCharacters(in: .whitespacesAndNewlines)
+                letter1 = under.first.map { String($0) } ?? ""
+            }
+            guard letter1.count >= 1, letter1.count <= 2, letter1.allSatisfy({ $0.isLetter && $0.isUppercase }) else { continue }
+            out.append(ScanWord(text: letter1, box: blob))
+        }
+        return out
+    }
+
+    /// Reads a page from its picture and checks whether its hidden text sits on the print. nil for pages that aren't
+    /// scans (or can't be read). Slow (about a second): use `page(_:)`, which keeps the result.
+    static func read(_ page: PDFPage) -> ScanPage? {
+        guard page.rotation % 360 == 0, mayBeScanned(page) else { return nil }
+        let box = page.bounds(for: .mediaBox)
+        guard box.width > 50, box.height > 50 else { return nil }
+        let scale = min(3, 3000 / max(box.width, box.height))
+        let w = Int(box.width * scale), hgt = Int(box.height * scale)
+        guard let ctx = CGContext(data: nil, width: w, height: hgt, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return nil }
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: hgt))
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -box.minX, y: -box.minY)
+        page.draw(with: .mediaBox, to: ctx)
+        guard let picture = ctx.makeImage(), let data = ctx.data else { return nil }
+        let row = ctx.bytesPerRow
+        let ink = Ink(pixels: Array(UnsafeBufferPointer(start: data.bindMemory(to: UInt8.self, capacity: row * hgt), count: row * hgt)),
+                      width: w, height: hgt, row: row, scale: scale, box: box)
+        // Vision's boxes are fractions of the picture, from its bottom left
+        func place(_ r: CGRect) -> CGRect {
+            CGRect(x: box.minX + r.minX * box.width, y: box.minY + r.minY * box.height, width: r.width * box.width, height: r.height * box.height)
+        }
+        let raw = BookPhotos.recognise(CIImage(cgImage: picture)).map { line in
+            snap(line.words.map { ScanWord(text: $0.text, box: place($0.box)) }, ink)
+        }
+        let found = layout(raw)
+        guard !found.lines.isEmpty else { return nil }
+        let caps = found.caps + inkCaps(found.lines, found.typical, ink, picture, known: found.caps,
+                                        hidden: { page.selection(for: $0)?.string ?? "" })
+        // does the Mac's hidden text have these words where they're printed?
+        let longWords = found.lines.flatMap { $0.words }.filter { plain($0.text).count >= 5 }
+        let step = max(1, longWords.count / 40)
+        var matched = 0, checked = 0
+        for k in stride(from: 0, to: longWords.count, by: step) {
+            let word = longWords[k]
+            let want = plain(word.text)
+            let got = plain(page.selection(for: word.box.insetBy(dx: 0.5, dy: word.box.height * 0.25))?.string ?? "")
+            checked += 1
+            if got.contains(want) || shared(want, got) * 10 >= want.count * 7 { matched += 1 }
+        }
+        let noText = (page.string ?? "").filter({ !$0.isWhitespace }).count < 20
+        let takeOver = noText || (checked >= 8 && matched * 10 < checked * 6)
+        return ScanPage(lines: found.lines, caps: caps, typical: found.typical, pitch: found.pitch, takeOver: takeOver, matched: matched, checked: checked)
+    }
+
+    // MARK: kept per page
+
+    private static let kept = NSMapTable<PDFPage, ScanPage>.weakToStrongObjects()
+    private static let notScanned = NSHashTable<PDFPage>.weakObjects()
+    private static var reading = Set<ObjectIdentifier>()
+    private static let queue = DispatchQueue(label: "pdfsearch.scantext", qos: .userInitiated)
+    /// a second copy of the open PDF, so pages can be read off the main thread without touching the one on screen
+    private static var copy: (url: URL, doc: PDFDocument)?
+
+    /// The page as read (from memory, or read now). Main thread. nil when it isn't a scan.
+    static func page(_ page: PDFPage) -> ScanPage? {
+        if let s = kept.object(forKey: page) { return s }
+        if notScanned.contains(page) { return nil }
+        let s = ScanText.read(page)
+        store(s, for: page)
+        return s
+    }
+
+    private static func store(_ s: ScanPage?, for page: PDFPage) {
+        if let s = s { kept.setObject(s, forKey: page) } else { notScanned.add(page) }
+    }
+
+    /// Reads a page in the background, so it's ready by the time you drag on it. Main thread.
+    static func prepare(_ page: PDFPage) {
+        guard kept.object(forKey: page) == nil, !notScanned.contains(page), !reading.contains(ObjectIdentifier(page)),
+              let doc = page.document, let url = doc.documentURL else { return }
+        let index = doc.index(for: page)
+        reading.insert(ObjectIdentifier(page))
+        queue.async { [weak page] in
+            if ScanText.copy?.url != url {
+                ScanText.copy = nil
+                if let d = PDFDocument(url: url) { ScanText.copy = (url: url, doc: d) }
+            }
+            // the copy's own highlights aren't drawn (no AppKit drawing off the main thread; the words are what matter)
+            let copyPage = ScanText.copy?.doc.page(at: index)
+            copyPage?.displaysAnnotations = false
+            let s = copyPage.flatMap { ScanText.read($0) }
+            DispatchQueue.main.async {
+                guard let page = page else { return }
+                ScanText.reading.remove(ObjectIdentifier(page))
+                if ScanText.kept.object(forKey: page) == nil && !ScanText.notScanned.contains(page) { ScanText.store(s, for: page) }
+            }
+        }
+    }
+
+    // MARK: selecting
+
+    /// The line a point is on (or nearest to), or the line a drop cap under the point begins.
+    static func locate(_ s: ScanPage, _ p: CGPoint) -> (line: Int, cap: Bool)? {
+        guard !s.lines.isEmpty else { return nil }
+        for c in s.caps where c.box.insetBy(dx: -2, dy: -2).contains(p) {
+            if let k = capLine(s, c) { return (k, true) }
+        }
+        func dx(_ b: CGRect) -> CGFloat { max(b.minX - p.x, 0, p.x - b.maxX) }
+        func dy(_ b: CGRect) -> CGFloat { max(b.minY - p.y, 0, p.y - b.maxY) }
+        let row = s.lines.indices.filter { s.lines[$0].box.minY - 1 <= p.y && p.y <= s.lines[$0].box.maxY + 1 }
+        if let k = row.min(by: { dx(s.lines[$0].box) < dx(s.lines[$1].box) }) { return (k, false) }
+        guard let k = s.lines.indices.min(by: { dy(s.lines[$0].box) * 4 + dx(s.lines[$0].box) < dy(s.lines[$1].box) * 4 + dx(s.lines[$1].box) })
+        else { return nil }
+        return (k, false)
+    }
+
+    /// The line a drop cap begins: the top line just right of it.
+    static func capLine(_ s: ScanPage, _ c: ScanWord) -> Int? {
+        let near = s.lines.indices.filter { i in
+            let b = s.lines[i].box
+            return b.minX >= c.box.maxX - 8 && b.minX <= c.box.maxX + s.typical * 3 && b.maxY >= c.box.minY && b.minY <= c.box.maxY
+                && c.box.height > min(b.height, s.pitch) * 1.6
+        }
+        return near.max { s.lines[$0].box.maxY < s.lines[$1].box.maxY }
+    }
+
+    static func cap(_ s: ScanPage, line: Int) -> ScanWord? { s.caps.first { capLine(s, $0) == line } }
+
+    /// The words from the one at `a` to the one at `b`, in reading order (either way round), whole words only.
+    static func select(_ s: ScanPage, from a: CGPoint, to b: CGPoint) -> [ScanSpan] {
+        guard var la = locate(s, a), var lb = locate(s, b) else { return [] }
+        var a = a, b = b
+        if la.line > lb.line || (la.line == lb.line && a.x > b.x && !la.cap) { swap(&la, &lb); swap(&a, &b) }
+        let lines = s.lines
+        // the first word: the one under the start or the next one to its right (past the end: the next line)
+        var start = (line: la.line, word: 0)
+        if !la.cap {
+            if let k = lines[la.line].words.firstIndex(where: { $0.box.maxX >= a.x }) { start.word = k }
+            else if la.line + 1 < lines.count { start = (la.line + 1, 0) }
+            else { start.word = lines[la.line].words.count - 1 }
+        }
+        // the last word: the one under the end or the last one to its left (before the start: the line before)
+        var end = (line: lb.line, word: 0)
+        if !lb.cap {
+            if let k = lines[lb.line].words.lastIndex(where: { $0.box.minX <= b.x }) { end.word = k }
+            else if lb.line > 0 { end = (lb.line - 1, lines[lb.line - 1].words.count - 1) }
+        }
+        guard start.line < end.line || (start.line == end.line && start.word <= end.word) else { return [] }
+        var out: [ScanSpan] = []
+        for i in start.line...end.line {
+            let first = i == start.line ? start.word : 0
+            let last = i == end.line ? end.word : lines[i].words.count - 1
+            if first <= last { out.append(ScanSpan(line: i, first: first, last: last)) }
+        }
+        return out
+    }
+
+    /// One rectangle per line, round the selected words (and a drop cap the selection starts with).
+    static func rects(_ s: ScanPage, _ spans: [ScanSpan]) -> [CGRect] {
+        spans.map { sp in
+            let l = s.lines[sp.line]
+            var x0 = l.words[sp.first].box.minX
+            let x1 = l.words[sp.last].box.maxX
+            if sp.first == 0, let c = cap(s, line: sp.line) { x0 = min(x0, c.box.minX) }
+            // as tall as the line, but no taller than the step to the next line, so lines don't overlap
+            let half = (s.pitch > 0 ? min(l.box.height, s.pitch) : l.box.height) / 2
+            return CGRect(x: x0 - 1, y: l.box.midY - half, width: x1 - x0 + 2, height: half * 2)
+        }
+    }
+
+    /// The selected words as one quote: a drop cap joined to its word, words broken across lines ("instru- ment") joined.
+    static func quote(_ s: ScanPage, _ spans: [ScanSpan]) -> String {
+        var out: [String] = []
+        for sp in spans {
+            var words = s.lines[sp.line].words[sp.first...sp.last].map { $0.text }
+            if sp.first == 0, let c = cap(s, line: sp.line), !words.isEmpty { words[0] = c.text + words[0] }
+            for (k, w) in words.enumerated() {
+                if k == 0, let p = out.last, p.count > 1, p.hasSuffix("-"), p.dropLast().last?.isLetter == true,
+                   w.first?.isLowercase == true {
+                    out[out.count - 1] = String(p.dropLast()) + w
+                } else {
+                    out.append(w)
+                }
+            }
+        }
+        return out.joined(separator: " ")
+    }
+
+    /// The words under a highlight's line boxes (for a highlight joined to an older one), in reading order.
+    static func spans(_ s: ScanPage, under rects: [CGRect]) -> [ScanSpan] {
+        var out: [ScanSpan] = []
+        for (i, l) in s.lines.enumerated() {
+            let inside = l.words.indices.filter { k in
+                let c = CGPoint(x: l.words[k].box.midX, y: l.words[k].box.midY)
+                return rects.contains { $0.insetBy(dx: -1, dy: -1).contains(c) }
+            }
+            if let f = inside.first, let e = inside.last { out.append(ScanSpan(line: i, first: f, last: e)) }
+        }
+        return out
+    }
+}
+
+/// A view laid over the PDF that never takes clicks (the blue of a selection on a scanned page).
+final class PassThroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class HighlightingPDFView: PDFView {
     var onHighlightAndNote: ((PDFSelection, HighlightLevel) -> Void)?
     var onRemove: ((PDFAnnotation) -> Void)?
@@ -1383,9 +2142,195 @@ final class HighlightingPDFView: PDFView {
         (a.type ?? "").replacingOccurrences(of: "/", with: "") == "Highlight"
     }
 
+    /// A selection made on a scanned page from its printed words (see ScanText); nil otherwise.
+    private(set) var scanSelection: ScanSelection?
+    /// told when a scanned-page selection starts or ends (true = there is one)
+    var onScanSelection: ((Bool) -> Void)?
+    private var scanViews: [PassThroughView] = []
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        watchPages()
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        watchPages()
+    }
+
+    /// Scanned pages are read in the background as they come into view, so a drag on them needn't wait.
+    private func watchPages() {
+        // queue nil: delivered on the posting thread (the main one). A main-queue observer can deadlock when PDFKit
+        // posts while the app is still starting; the work is put off to the next turn of the main loop instead.
+        let nc = NotificationCenter.default
+        _ = nc.addObserver(forName: .PDFViewPageChanged, object: self, queue: nil) { [weak self] _ in
+            DispatchQueue.main.async { self?.prepareScans() }
+        }
+        _ = nc.addObserver(forName: .PDFViewDocumentChanged, object: self, queue: nil) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.setScanSelection(nil)
+                self?.prepareScans()
+            }
+        }
+        _ = nc.addObserver(forName: .PDFViewScaleChanged, object: self, queue: nil) { [weak self] _ in
+            DispatchQueue.main.async { self?.placeScanViews() }
+        }
+        _ = nc.addObserver(forName: NSView.frameDidChangeNotification, object: self, queue: nil) { [weak self] _ in
+            DispatchQueue.main.async { self?.placeScanViews() }
+        }
+    }
+
+    private var prepareWork: DispatchWorkItem?
+    /// Reads the page in view and its neighbours, once scrolling has paused for a moment.
+    private func prepareScans() {
+        prepareWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.prepareNow() }
+        prepareWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+    private func prepareNow() {
+        guard let doc = document, let page = currentPage else { return }
+        let i = doc.index(for: page)
+        for k in [i, i + 1, i - 1] where k >= 0 && k < doc.pageCount {
+            if let p = doc.page(at: k) { ScanText.prepare(p) }
+        }
+    }
+
+    /// Shows (or clears) a scanned-page selection, drawn as blue boxes over the page.
+    func setScanSelection(_ sel: ScanSelection?) {
+        let had = scanSelection != nil
+        scanSelection = sel
+        placeScanViews()
+        if had != (sel != nil) { onScanSelection?(sel != nil) }
+    }
+
+    private func placeScanViews() {
+        guard let docView = documentView, let sel = scanSelection, sel.page.document === document else {
+            scanViews.forEach { $0.removeFromSuperview() }
+            scanViews = []
+            return
+        }
+        while scanViews.count < sel.rects.count {
+            let v = PassThroughView(frame: .zero)
+            v.wantsLayer = true
+            v.layer?.backgroundColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.45).cgColor
+            scanViews.append(v)
+        }
+        while scanViews.count > sel.rects.count { scanViews.removeLast().removeFromSuperview() }
+        for (v, r) in zip(scanViews, sel.rects) {
+            v.frame = docView.convert(convert(r, from: sel.page), from: self)
+            // on top of the page (PDFKit adds page views as you scroll)
+            v.removeFromSuperview()
+            docView.addSubview(v)
+        }
+    }
+
+    /// The scanned page under a window point, if it's one whose selecting the app does itself.
+    private func scanPage(at windowPoint: NSPoint) -> (page: PDFPage, point: NSPoint, scan: ScanPage)? {
+        guard let hit = pagePoint(windowPoint), let scan = ScanText.page(hit.page), scan.takeOver else { return nil }
+        return (hit.page, hit.point, scan)
+    }
+
+    /// A drag on a scanned page with misplaced hidden text: select the printed words between the drag's ends.
+    /// A click without a drag goes to PDFKit as usual (links, clicking a highlight).
+    private func dragOnScan(_ down: NSEvent, _ start: (page: PDFPage, point: NSPoint, scan: ScanPage)) {
+        guard let w = window else { return }
+        var moved = false
+        func show(_ e: NSEvent) {
+            let p = convert(convert(e.locationInWindow, from: nil), to: start.page)
+            let spans = ScanText.select(start.scan, from: start.point, to: p)
+            if spans.isEmpty { setScanSelection(nil); return }
+            setScanSelection(ScanSelection(page: start.page, scan: start.scan, spans: spans,
+                                           rects: ScanText.rects(start.scan, spans), quote: ScanText.quote(start.scan, spans)))
+        }
+        while let e = w.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if e.type == .leftMouseDragged {
+                if !moved {
+                    let dx = e.locationInWindow.x - down.locationInWindow.x, dy = e.locationInWindow.y - down.locationInWindow.y
+                    if dx * dx + dy * dy < 9 { continue }
+                    moved = true
+                }
+                _ = documentView?.autoscroll(with: e)
+                show(e)
+            } else {
+                if moved { show(e); return }
+                // just a click: hand it to PDFKit
+                w.postEvent(e, atStart: true)
+                super.mouseDown(with: down)
+                return
+            }
+        }
+    }
+
+    /// where the last drag started, for keeping a selection to one column
+    private var dragStart: (page: PDFPage, point: NSPoint)?
+    /// set when a selection was kept to one column: its highlight stops at the column's edges and keeps this quote
+    private(set) var columnCut: (text: String, page: PDFPage, edges: ClosedRange<CGFloat>, quote: String, from: NSPoint, to: NSPoint)?
+
+    private func pagePoint(_ windowPoint: NSPoint) -> (page: PDFPage, point: NSPoint)? {
+        let p = convert(windowPoint, from: nil)
+        guard let page = page(for: p, nearest: true) else { return nil }
+        return (page, convert(p, to: page))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        setScanSelection(nil)
+        if event.clickCount == 1, event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty,
+           let start = scanPage(at: event.locationInWindow) {
+            let onLink = start.page.annotations.contains {
+                ($0.type ?? "").replacingOccurrences(of: "/", with: "") == "Link" && $0.bounds.contains(start.point)
+            }
+            if !onLink {
+                // PDFKit would take the keyboard on a click; it doesn't see this one, so take it here (for H, ⌘C)
+                window?.makeFirstResponder(self)
+                clearSelection()
+                dragStart = nil
+                columnCut = nil
+                dragOnScan(event, start)
+                return
+            }
+        }
+        // a double click on such a page selects the printed word under it, a triple click its line
+        if event.clickCount == 2 || event.clickCount == 3, let at = scanPage(at: event.locationInWindow),
+           let hit = ScanText.locate(at.scan, at.point), !hit.cap {
+            let line = at.scan.lines[hit.line]
+            let spans = event.clickCount == 3 ? [ScanSpan(line: hit.line, first: 0, last: line.words.count - 1)]
+                                              : ScanText.select(at.scan, from: at.point, to: at.point)
+            if !spans.isEmpty {
+                window?.makeFirstResponder(self)
+                clearSelection()
+                setScanSelection(ScanSelection(page: at.page, scan: at.scan, spans: spans,
+                                               rects: ScanText.rects(at.scan, spans), quote: ScanText.quote(at.scan, spans)))
+                return
+            }
+        }
+        // shift-click extends a selection on purpose, maybe into the next column: leave that alone
+        dragStart = event.modifierFlags.contains(.shift) ? nil : pagePoint(event.locationInWindow)
+        columnCut = nil
+        super.mouseDown(with: event)
+        // PDFView may follow the whole drag inside mouseDown; if the button is already up, the selection is final
+        if NSEvent.pressedMouseButtons & 1 == 0, let w = window { keepToOneColumn(end: pagePoint(w.mouseLocationOutsideOfEventStream)) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        keepToOneColumn(end: pagePoint(event.locationInWindow))
+    }
+
+    /// A drag that starts and ends in the same column selects only that column (see ColumnGuard).
+    private func keepToOneColumn(end: (page: PDFPage, point: NSPoint)?) {
+        guard let start = dragStart, let end = end, start.page == end.page, let sel = currentSelection,
+              let cut = ColumnGuard.cut(sel, on: start.page, from: start.point, to: end.point) else { return }
+        columnCut = (cut.selection.string ?? "", start.page, cut.edges, cut.quote, start.point, end.point)
+        setCurrentSelection(cut.selection, animate: false)
+    }
+
     /// H highlights the selected text (as Interesting; tick Essential on its card to change that).
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection([.command, .control, .option])
+        if mods.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "h", scanSelection != nil {
+            onHighlightAndNote?(PDFSelection(document: document ?? PDFDocument()), .interesting)
+            return
+        }
         if mods.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "h",
            let sel = currentSelection, let t = sel.string, t.contains(where: { !$0.isWhitespace }) {
             onHighlightAndNote?(sel, .interesting)
@@ -1397,7 +2342,7 @@ final class HighlightingPDFView: PDFView {
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
         var extra: [NSMenuItem] = []
-        if let sel = currentSelection, let text = sel.string, text.contains(where: { !$0.isWhitespace }) {
+        if scanSelection != nil || (currentSelection?.string ?? "").contains(where: { !$0.isWhitespace }) {
             let item = NSMenuItem(title: "Highlight", action: #selector(noteSelectionItem(_:)), keyEquivalent: "")
             item.target = self
             extra.append(item)
@@ -1436,7 +2381,15 @@ final class HighlightingPDFView: PDFView {
     }
     @objc private func noteSelectionItem(_ sender: NSMenuItem) {
         let level = HighlightLevel(rawValue: sender.representedObject as? String ?? "") ?? .interesting
-        if let sel = currentSelection { onHighlightAndNote?(sel, level) }
+        if scanSelection != nil { onHighlightAndNote?(PDFSelection(document: document ?? PDFDocument()), level) }
+        else if let sel = currentSelection { onHighlightAndNote?(sel, level) }
+    }
+
+    /// ⌘C on a scanned page copies the printed words selected.
+    @objc override func copy(_ sender: Any?) {
+        guard let sel = scanSelection else { super.copy(sender); return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(sel.quote, forType: .string)
     }
     @objc private func setLevelItem(_ sender: NSMenuItem) {
         guard let pair = sender.representedObject as? [Any], pair.count == 2,
@@ -1506,6 +2459,10 @@ final class Viewer: ObservableObject {
             self?.flushSave()
         })
         pdfView.onHighlightAndNote = { [weak self] _, level in self?.highlightAndComment(level) }
+        pdfView.onScanSelection = { [weak self] has in
+            guard let self = self, has != self.hasSelection else { return }
+            self.hasSelection = has
+        }
         pdfView.onSetLevel = { [weak self] ann, level in self?.setLevel(ann, level) }
         pdfView.onRemove = { [weak self] ann in self?.removeHighlight(ann) }
         pdfView.onEditNote = { [weak self] ann in
@@ -1515,7 +2472,7 @@ final class Viewer: ObservableObject {
         observers.append(nc.addObserver(forName: .PDFViewSelectionChanged, object: pdfView, queue: nil) { [weak self] _ in
             guard let self = self else { return }
             let t = self.pdfView.currentSelection?.string ?? ""
-            let has = t.contains(where: { !$0.isWhitespace })
+            let has = t.contains(where: { !$0.isWhitespace }) || self.pdfView.scanSelection != nil
             if has != self.hasSelection { self.hasSelection = has }
         })
         // Clicking a highlight in the PDF selects its note card.
@@ -1540,6 +2497,12 @@ final class Viewer: ObservableObject {
 
     /// H, the Highlight button or ⌃⌘H: highlight the selected text and put the cursor in its note.
     func highlightAndComment(_ level: HighlightLevel = .interesting) {
+        if let scan = pdfView.scanSelection {
+            let made = addScanHighlight(scan, level: level)
+            hasSelection = false
+            if let a = made { focusNoteID = ObjectIdentifier(a) }
+            return
+        }
         guard let sel = pdfView.currentSelection, let text = sel.string, text.contains(where: { !$0.isWhitespace }) else {
             Library.shared.showFlash("Select some text in the PDF first, then press H")
             return
@@ -1664,12 +2627,19 @@ final class Viewer: ObservableObject {
     func addHighlight(_ sel: PDFSelection, level: HighlightLevel = .interesting) -> [PDFAnnotation] {
         guard pdfView.document != nil else { return [] }
         var made: [PDFAnnotation] = []
+        // a selection kept to one column: stop each line at the column's edges, and keep the quote as selected,
+        // since reading the text back from under the highlight would pick up the other column again
+        let cut = pdfView.columnCut.flatMap { $0.text == (sel.string ?? "") ? $0 : nil }
         // one annotation per page, one quad per line (like Preview)
         var byPage: [PDFPage: [CGRect]] = [:]
         var order: [PDFPage] = []
         for line in sel.selectionsByLine() {
             for page in line.pages {
-                let r = line.bounds(for: page)
+                var r = line.bounds(for: page)
+                if let c = cut, c.page == page {
+                    let x0 = max(r.minX, c.edges.lowerBound - 1), x1 = min(r.maxX, c.edges.upperBound + 1)
+                    r = CGRect(x: x0, y: r.minY, width: max(0, x1 - x0), height: r.height)
+                }
                 guard r.width > 0.5, r.height > 0.5 else { continue }
                 if byPage[page] == nil { order.append(page) }
                 byPage[page, default: []].append(r)
@@ -1690,6 +2660,14 @@ final class Viewer: ObservableObject {
             ann.color = touched.compactMap { HighlightLevel.of($0) }.first?.nsColor ?? level.nsColor
             let kept = touched.map { BookMarks.splitContents($0.contents ?? "").note }.filter { !$0.isEmpty }
             if !kept.isEmpty { ann.contents = kept.joined(separator: "\n") }
+            if let c = cut, c.page == page, touched.isEmpty {
+                // the words as printed, read off the page; the hidden text's version if that fails
+                var q = ColumnGuard.printedText(on: page, column: c.edges, from: c.from, to: c.to) ?? c.quote
+                if let re = try? NSRegularExpression(pattern: "([a-z])- ([a-z])") {
+                    q = re.stringByReplacingMatches(in: q, range: NSRange(q.startIndex..., in: q), withTemplate: "$1$2")
+                }
+                ann.contents = BookMarks.joinContents(note: "", quote: q)
+            }
             ann.quadrilateralPoints = rects.flatMap { r -> [NSValue] in
                 let x0 = r.minX - box.minX, x1 = r.maxX - box.minX
                 let y0 = r.minY - box.minY, y1 = r.maxY - box.minY
@@ -1705,6 +2683,41 @@ final class Viewer: ObservableObject {
         markUnsaved()
         refreshNotes()
         return made
+    }
+
+    /// A highlight on a scanned page, from words read off the page: one box per printed line, and the printed words
+    /// as its quote (kept in the highlight as "Edited quote:", since the hidden text under it is wrong).
+    @discardableResult
+    func addScanHighlight(_ sel: ScanSelection, level: HighlightLevel = .interesting) -> PDFAnnotation? {
+        let page = sel.page
+        guard pdfView.document != nil, page.document === pdfView.document, !sel.rects.isEmpty else { return nil }
+        var rects = sel.rects
+        // touching an existing highlight extends it, keeping its note and level, instead of stacking a second one
+        let touched = page.annotations.filter { old in
+            HighlightingPDFView.isHighlight(old) && Marginalia.lineRects(old).contains { o in rects.contains { $0.intersects(o) } }
+        }
+        for old in touched { rects += Marginalia.lineRects(old) }
+        rects = BookMarks.mergeLines(rects)
+        guard let first = rects.first else { return nil }
+        let box = rects.dropFirst().reduce(first) { $0.union($1) }
+        let ann = PDFAnnotation(bounds: box, forType: .highlight, withProperties: nil)
+        ann.color = touched.compactMap { HighlightLevel.of($0) }.first?.nsColor ?? level.nsColor
+        let kept = touched.map { BookMarks.splitContents($0.contents ?? "").note }.filter { !$0.isEmpty }
+        let quote = touched.isEmpty ? sel.quote : ScanText.quote(sel.scan, ScanText.spans(sel.scan, under: rects))
+        ann.contents = BookMarks.joinContents(note: kept.joined(separator: "\n"), quote: quote)
+        ann.quadrilateralPoints = rects.flatMap { r -> [NSValue] in
+            let x0 = r.minX - box.minX, x1 = r.maxX - box.minX
+            let y0 = r.minY - box.minY, y1 = r.maxY - box.minY
+            return [NSValue(point: NSPoint(x: x0, y: y1)), NSValue(point: NSPoint(x: x1, y: y1)),
+                    NSValue(point: NSPoint(x: x0, y: y0)), NSValue(point: NSPoint(x: x1, y: y0))]
+        }
+        ann.userName = NSFullUserName()
+        ann.modificationDate = Date()
+        pdfView.setScanSelection(nil)
+        swapHighlights(on: page, remove: touched, add: [ann], name: "Highlight")
+        markUnsaved()
+        refreshNotes()
+        return ann
     }
 
     func removeHighlight(_ ann: PDFAnnotation) {
@@ -1953,6 +2966,48 @@ enum ObsidianVaults {
     }
 }
 
+/// Bookmarked papers, kept as a plain note: one `[[@key]]` link per line in Bookmarks.md, at the top of the Obsidian
+/// vault the paper notes are in (or in the notes folder itself, without a vault). Deleting a line removes the bookmark.
+enum Bookmarks {
+    static var file: String {
+        (Marginalia.vaultRoot(Paths.notesFolder) ?? Paths.notesFolder) + "/Bookmarks.md"
+    }
+    static let header = "# Bookmarks\n\nPapers bookmarked in PDF Search (the bookmark under each paper's picture, or ⌘D). Delete a line here to remove its bookmark.\n\n"
+
+    /// the keys linked in the text, in order, each once
+    static func keys(in text: String) -> [String] {
+        var out: [String] = [], seen = Set<String>()
+        for line in text.components(separatedBy: .newlines) {
+            if let k = key(of: line), seen.insert(k).inserted { out.append(k) }
+        }
+        return out
+    }
+
+    /// the first [[@key]] on a line (an alias or heading after | or # isn't part of the key)
+    static func key(of line: String) -> String? {
+        guard let a = line.range(of: "[[@") else { return nil }
+        let rest = line[a.upperBound...]
+        guard let b = rest.range(of: "]]") else { return nil }
+        let inside = rest[..<b.lowerBound]
+        let k = String(inside.prefix { $0 != "|" && $0 != "#" }).trimmingCharacters(in: .whitespaces)
+        return k.isEmpty ? nil : BibIndex.norm(k)
+    }
+
+    /// The text with a line for `key` added at the end (nil only makes sure the header is there).
+    static func adding(_ newKey: String?, note: String, to text: String) -> String {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? header : text
+        guard let k = newKey, !keys(in: t).contains(k) else { return t }
+        if !t.hasSuffix("\n") { t += "\n" }
+        let n = note.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        return t + "- [[@\(k)]]" + (n.isEmpty ? "" : " " + n) + "\n"
+    }
+
+    /// The text without the lines linking to `key`.
+    static func removing(_ gone: String, from text: String) -> String {
+        text.components(separatedBy: "\n").filter { Bookmarks.key(of: $0) != gone }.joined(separator: "\n")
+    }
+}
+
 /// Where the library lives. Defaults work with or without Obsidian; change them in Settings (⌘,).
 enum Paths {
     static func setting(_ key: String) -> String? {
@@ -2136,6 +3191,12 @@ final class Library: ObservableObject {
     /// the "Search in ▸ Recently Edited" choice: papers you've highlighted or written notes in, newest first
     static let recentScope = "\u{1}recent"
     static let addedScope = "\u{1}added"
+    /// the "Search in ▸ Bookmarked" choice: papers listed in Bookmarks.md
+    static let bookmarksScope = "\u{1}bookmarks"
+    /// keys of bookmarked papers (a PDF with no details goes by its file name, as its paper note does)
+    @Published private(set) var bookmarks: Set<String> = []
+    /// bumped by Edit ▸ Bookmark This Paper (⌘D)
+    @Published var bookmarkRequest = 0
 
     @Published var query = "" { didSet { if query != oldValue { scheduleSearch() } } }
     @Published private(set) var results: [Hit] = []
@@ -2204,9 +3265,11 @@ final class Library: ObservableObject {
         reader = DB(path: file)
         errorMessage = err
         refresh()
+        loadBookmarks()
         // pick up edits to library.bib (or new reference .bib files) whenever the app comes to the front
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.reloadBib()
+            self?.loadBookmarks()      // lines deleted from Bookmarks.md in Obsidian
             self?.checkPhotoInbox()
             self?.syncOwnNotesSoon()   // what you wrote in your paper notes since
         }
@@ -2615,6 +3678,96 @@ final class Library: ObservableObject {
         }
     }
 
+    // MARK: bookmarks (kept in Bookmarks.md, one [[@key]] link per line)
+
+    /// Reads Bookmarks.md. Called at launch and whenever the app comes to the front.
+    func loadBookmarks() {
+        let text = (try? String(contentsOfFile: Bookmarks.file, encoding: .utf8)) ?? ""
+        let keys = Set(Bookmarks.keys(in: text))
+        // the stick unplugged: keep what was there rather than showing nothing bookmarked
+        if keys.isEmpty && !FileManager.default.fileExists(atPath: (Bookmarks.file as NSString).deletingLastPathComponent) { return }
+        guard keys != bookmarks else { return }
+        bookmarks = keys
+        if scope == Library.bookmarksScope { runSearchNow() }
+    }
+
+    /// The key a paper is bookmarked under: its library key, or for a PDF with no details its file name.
+    func bookmarkKey(entry: BibEntry?, path: String?) -> String? {
+        var e = entry ?? path.flatMap { bib.entry(forPath: $0) }
+        if let x = e, !x.inLibrary, let f = path ?? x.file, let l = bib.entry(forPath: f), l.inLibrary { e = l }
+        if let x = e { return x.inLibrary ? x.key : nil }
+        guard let p = path, !p.isEmpty else { return nil }
+        return BibIndex.norm(((p as NSString).lastPathComponent as NSString).deletingPathExtension)
+    }
+
+    func isBookmarked(_ h: Hit) -> Bool {
+        guard !bookmarks.isEmpty, let k = bookmarkKey(entry: h.entry, path: h.path.isEmpty ? nil : h.path) else { return false }
+        return bookmarks.contains(k)
+    }
+
+    /// Bookmark a paper, or take its bookmark off. A reference entry (e.g. a conference archive's) joins library.bib
+    /// first, as it does when cited, and the paper's note is made so the link in Bookmarks.md leads somewhere.
+    func toggleBookmark(entry: BibEntry?, path: String?) {
+        var entry = entry ?? path.flatMap { bib.entry(forPath: $0) }
+        if let e = entry, !e.inLibrary, bookmarkKey(entry: e, path: path) == nil {
+            guard let r = ensureInLibrary(e) else { return }
+            entry = r.entry
+        }
+        guard let key = bookmarkKey(entry: entry, path: path) else { return }
+        let file = Bookmarks.file
+        let dir = (file as NSString).deletingLastPathComponent
+        guard FileManager.default.fileExists(atPath: dir) else {
+            showFlash("Couldn't save the bookmark: \(dir) isn't there (is the drive plugged in?)", seconds: 8)
+            return
+        }
+        let text = (try? String(contentsOfFile: file, encoding: .utf8)) ?? ""
+        let on = !Bookmarks.keys(in: text).contains(key)
+        let title = entry.map { ($0.shortCite + " " + $0.title).trimmingCharacters(in: .whitespaces) }
+            ?? ((path ?? "") as NSString).lastPathComponent
+        let new = on ? Bookmarks.adding(key, note: title, to: text) : Bookmarks.removing(key, from: text)
+        do {
+            try new.write(toFile: file, atomically: true, encoding: .utf8)
+        } catch {
+            showFlash("Couldn't save the bookmark: \(error.localizedDescription)", seconds: 8)
+            return
+        }
+        if on {
+            if let p = path { ensurePaperNote(pdf: p) } else if let e = entry { ensurePaperNote(entry: e) }
+        }
+        bookmarks = Set(Bookmarks.keys(in: new))
+        showFlash(on ? "Bookmarked @\(key)" : "Removed the bookmark from @\(key)")
+        if scope == Library.bookmarksScope { runSearchNow() }
+    }
+
+    /// Opens Bookmarks.md (in Obsidian when it's in a vault), making it first if there isn't one.
+    func openBookmarksNote() {
+        let file = Bookmarks.file
+        if !FileManager.default.fileExists(atPath: file) {
+            try? Bookmarks.adding(nil, note: "", to: "").write(toFile: file, atomically: true, encoding: .utf8)
+        }
+        Marginalia.openNote(file)
+    }
+
+    /// For Search in ▸ Bookmarked (main thread): the PDFs to list, and entries with no PDF (with their place in bib.entries).
+    private func bookmarkedPapers(bib: BibIndex, indexed: Set<String>) -> (paths: Set<String>, entries: [(Int, BibEntry)]) {
+        var paths = Set<String>(), entries: [(Int, BibEntry)] = [], stems = Set<String>()
+        let lib = Paths.libraryFolder
+        for key in bookmarks {
+            guard let e = bib.libraryByStem[key] else { stems.insert(key); continue }
+            if let f = e.file, indexed.contains(BibIndex.norm(f)) { paths.insert(BibIndex.norm(f)) }
+            else if indexed.contains(BibIndex.norm(lib + "/" + key + ".pdf")) { paths.insert(BibIndex.norm(lib + "/" + key + ".pdf")) }
+            else if let i = bib.entries.firstIndex(where: { $0.inLibrary && $0.key == key }) { entries.append((i, e)) }
+        }
+        if !stems.isEmpty {
+            // PDFs with no details are bookmarked by file name
+            for p in indexed where stems.contains(((p as NSString).lastPathComponent as NSString).deletingPathExtension)
+                && bib.entry(forPath: p)?.inLibrary != true {
+                paths.insert(p)
+            }
+        }
+        return (paths, entries)
+    }
+
     func syncOwnNotesSoon() {
         writeQ.async { if self.syncOwnNotes() { DispatchQueue.main.async { self.runSearchNow() } } }
     }
@@ -2860,7 +4013,8 @@ final class Library: ObservableObject {
             self.docCount = n
             self.folders = f
             self.indexedPaths = paths
-            if let s = self.scope, s != Library.myNotesScope, s != Library.recentScope, s != Library.addedScope, !f.contains(where: { $0.path == s }) { self.scope = nil }
+            if let s = self.scope, s != Library.myNotesScope, s != Library.recentScope, s != Library.addedScope, s != Library.bookmarksScope,
+               !f.contains(where: { $0.path == s }) { self.scope = nil }
         }
     }
 
@@ -2956,12 +4110,39 @@ final class Library: ObservableObject {
         let myNotes = self.scope == Library.myNotesScope
         let added = self.scope == Library.addedScope
         let recent = self.scope == Library.recentScope || added
-        let scope = (!myNotes && !recent) ? self.scope : nil
+        let marked = self.scope == Library.bookmarksScope
+        let scope = (!myNotes && !recent && !marked) ? self.scope : nil
         let bib = self.bib
         let indexed = self.indexedPaths
+        let wanted: (paths: Set<String>, entries: [(Int, BibEntry)]) = marked ? bookmarkedPapers(bib: bib, indexed: indexed) : (paths: Set<String>(), entries: [])
         readQ.async {
             let (fts, terms, parts) = Library.parse(q)
             let empty = q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if marked {
+                // bookmarked papers, by author; typing searches just those
+                var hits: [Hit]
+                if empty {
+                    hits = self.reader.allFiles(scope: nil).filter { wanted.paths.contains(BibIndex.norm($0.path)) }
+                } else if fts.isEmpty {
+                    hits = []
+                } else {
+                    hits = self.reader.search(all: parts, scope: nil).filter { wanted.paths.contains(BibIndex.norm($0.path)) }
+                    self.attachNotes(&hits, fts: fts, scope: nil, bib: bib, indexed: indexed)
+                }
+                for i in hits.indices where hits[i].entry == nil { hits[i].entry = bib.entry(forPath: hits[i].path) }
+                let folded = terms.map(BibIndex.fold).filter { !$0.isEmpty }
+                for (i, e) in wanted.entries where empty || (!fts.isEmpty && Library.entryMatches(bib.searchBlobs[i], folded)) {
+                    hits.append(Hit(id: -(i + 1), path: "", page: 0, badge: e.kindLabel + " · no PDF", snippet: nil, entry: e))
+                }
+                if empty { hits.sort { $0.sortKey.localizedStandardCompare($1.sortKey) == .orderedAscending } }
+                DispatchQueue.main.async {
+                    guard g == self.searchGen else { return }
+                    self.results = hits
+                    self.scopedCount = hits.count
+                    if self.terms != terms { self.terms = terms }
+                }
+                return
+            }
             if recent {
                 // papers you've worked on (or added), newest first; typing searches just those
                 let rec = added ? self.reader.addedFiles() : self.reader.recentFiles()
@@ -3793,6 +4974,55 @@ enum SelfTest {
         fm.createFile(atPath: shot.path, contents: Data("two".utf8))
         let m2 = BookPhotos.move(shot, into: done)
         print("SELFTEST photo inbox: moved \(m1) \(m2), Done holds \(((try? fm.contentsOfDirectory(atPath: done)) ?? []).sorted()), left behind=\(fm.fileExists(atPath: shot.path)) (expect true true [IMG_1 2.jpg, IMG_1.jpg] false)")
+        do {
+            // two columns of ink with a speck in the gap, and a 1-pixel rule
+            var dark = [Int](repeating: 0, count: 300)
+            for x in 20..<130 { dark[x] = 40 }
+            dark[140] = 1
+            for x in 150..<280 { dark[x] = 40 }
+            let cols = ColumnGuard.columns(dark: dark, rows: 200, minGap: 8, minWidth: 60)
+            // a joined line: left column's words (running too wide, to 175), then the right column's, then the next left line
+            let words: [(minX: CGFloat, maxX: CGFloat, y: CGFloat, h: CGFloat)] =
+                [(20, 60, 500, 10), (66, 120, 500, 10), (126, 175, 500, 10),
+                 (152, 170, 500, 10), (176, 230, 500, 10), (20, 70, 488, 10), (76, 110, 488, 10)]
+            let col: (CGFloat) -> Int = { x in cols.lastIndex { CGFloat($0.lowerBound) <= x + 3 } ?? 0 }
+            let k = ColumnGuard.keep(words, column: col, keepColumn: 0).map { $0 ? 1 : 0 }
+            print("SELFTEST columns: \(cols) \(k) (expect [20...129, 150...279] [1, 1, 1, 0, 0, 1, 1])")
+            // words read off a page: a drop cap T beside "hey", two lines; drag from "hey" to after "lesson."
+            let found: [(text: String, box: CGRect)] = [
+                ("T", CGRect(x: 69, y: 630, width: 14, height: 26)),
+                ("hey", CGRect(x: 84, y: 640, width: 16, height: 9)), ("began", CGRect(x: 103, y: 640, width: 25, height: 9)),
+                ("tests.", CGRect(x: 32, y: 628, width: 24, height: 9)), ("the", CGRect(x: 60, y: 628, width: 14, height: 9)),
+                ("day's", CGRect(x: 32, y: 616, width: 22, height: 9)), ("lesson.", CGRect(x: 58, y: 616, width: 30, height: 9)),
+                ("Why", CGRect(x: 32, y: 604, width: 18, height: 9))]
+            print("SELFTEST columns passage: \(ColumnGuard.passage(found, from: NSPoint(x: 85, y: 644), to: NSPoint(x: 90, y: 620)) ?? "-") (expect They began tests. the day's lesson.)")
+        }
+        do {
+            // an ordinary PDF (made here, with real text): its pages are never taken over
+            let made = NSMutableData()
+            var mb = CGRect(x: 0, y: 0, width: 300, height: 200)
+            if let consumer = CGDataConsumer(data: made as CFMutableData), let c = CGContext(consumer: consumer, mediaBox: &mb, nil) {
+                c.beginPDFPage(nil)
+                let line = CTLineCreateWithAttributedString(NSAttributedString(string: "An ordinary line of text set in a real font, for checking.",
+                                                                               attributes: [.font: NSFont.systemFont(ofSize: 9)]))
+                c.textPosition = CGPoint(x: 20, y: 150)
+                CTLineDraw(line, c)
+                c.endPDFPage()
+                c.closePDF()
+            }
+            let plainPage = PDFDocument(data: made as Data)?.page(at: 0)
+            let maybe = plainPage.map { ScanText.mayBeScanned($0) } ?? true
+            let readPlain = plainPage.flatMap { ScanText.read($0) } == nil ? "nil" : "something"
+            print("SELFTEST scan ordinary page: maybeScanned=\(maybe) read=\(readPlain) (expect maybeScanned=false read=nil)")
+        }
+        do {
+            var t = Bookmarks.adding("smith2020a", note: "Smith (2020) A", to: "")
+            t = Bookmarks.adding("jones2019b", note: "Jones (2019) B", to: t)
+            t = Bookmarks.adding("smith2020a", note: "again", to: t)
+            let mixed = t + "- [[@lee2021c|Lee]] by hand\n"
+            let gone = Bookmarks.removing("smith2020a", from: mixed)
+            print("SELFTEST bookmarks: \(Bookmarks.keys(in: mixed)) \(Bookmarks.keys(in: gone)) \(gone.hasPrefix("# Bookmarks")) (expect [\"smith2020a\", \"jones2019b\", \"lee2021c\"] [\"jones2019b\", \"lee2021c\"] true)")
+        }
         print("SELFTEST obsidian link: \(Marginalia.obsidianLink(note: "/Volumes/R/My Vault/Literature/@smith2020a.md", vault: "/Volumes/R/My Vault") ?? "-") (expect vault=My%20Vault&file=Literature%2F%40smith2020a)")
         // the marker on an ordinary PDF (how page numbers get fixed on existing papers)
         if let doc2 = PDFDocument(data: BookPhotos.pageData(p41) ?? Data()), let only = doc2.page(at: 0) {
@@ -7072,7 +8302,7 @@ enum BookPhotos {
         }
     }
 
-    private static func recognise(_ image: CIImage) -> [OCRLine] {
+    static func recognise(_ image: CIImage) -> [OCRLine] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true

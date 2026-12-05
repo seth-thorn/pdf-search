@@ -111,4 +111,6 @@ Click **README** at the bottom of the results list (or **Help ▸ PDF Search REA
 
 **What's new in your library?** **Search in ▸ Recently Added** (⇧⌘D) lists it, newest first.
 
+**Papers for what you're writing:** click the bookmark under a paper's picture, or press ⌘D while reading it. **Search in ▸ Bookmarked** (⇧⌘B) lists them. They're kept as links in `Bookmarks.md` in your Obsidian vault; click again, or delete the line there, to remove a bookmark.
+
 More detail: the [README](README.md) and [Developer Notes](dist/Developer%20Notes.md).
