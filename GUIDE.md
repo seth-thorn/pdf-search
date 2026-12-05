@@ -26,7 +26,8 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 - **Changed your mind?** Click **Remove** on a card, then **⌘Z** to undo or **⇧⌘Z** to redo.
 - **Click a card** to jump to its passage in the PDF (it's briefly outlined).
 - **About this paper** (top of the column) is for notes on the whole paper.
-- Add **#tags** to a note (e.g. `#improvisation`) to group ideas across papers. Click a tag to see every note with it.
+- Add **#tags** to a note (e.g. `#improvisation`) to group ideas across papers. Click a tag to see every note with it. Tags turn blue as you type.
+- Type **@** and a few letters of an author, title or key to link another paper. ↑ ↓ choose, Return puts in `[[@key]]`. The **Links** tab (beside Notes) lists the papers this one links to and the notes elsewhere that link to it; click one to open it.
 - Everything is saved **inside the PDF**, as standard PDF comments, so Preview and other apps see it too.
 
 ---

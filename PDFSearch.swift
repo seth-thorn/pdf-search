@@ -5016,6 +5016,18 @@ enum SelfTest {
             print("SELFTEST scan ordinary page: maybeScanned=\(maybe) read=\(readPlain) (expect maybeScanned=false read=nil)")
         }
         do {
+            let tv = NoteNSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+            tv.string = "see @ghaz"
+            tv.setSelectedRange(NSRange(location: 9, length: 0))
+            let word = tv.atWord.map { (tv.string as NSString).substring(with: $0) } ?? "-"
+            tv.string = "mail a@b"
+            tv.setSelectedRange(NSRange(location: 8, length: 0))
+            let mail = tv.atWord == nil
+            let blue = NoteTextView.blueRanges("x #tag and [[@smith2020a]] and #two").count
+            print("SELFTEST note box: \(word) \(mail) \(blue) (expect @ghaz true 3)")
+            print("SELFTEST links: \(Marginalia.linkKeys(in: "see [[@a2020b]] and [[@c2021d]], again [[@a2020b]]")) (expect [a2020b, c2021d])")
+        }
+        do {
             var t = Bookmarks.adding("smith2020a", note: "Smith (2020) A", to: "")
             t = Bookmarks.adding("jones2019b", note: "Jones (2019) B", to: t)
             t = Bookmarks.adding("smith2020a", note: "again", to: t)
@@ -5127,6 +5139,21 @@ enum Marginalia {
             if !t.isEmpty, seen.insert(t.lowercased()).inserted { out.append(t) }
         }
         return out
+    }
+
+    private static let linkPattern = try! NSRegularExpression(pattern: "\\[\\[@([^\\]\\s|#]+)")
+    /// the keys of the [[@key]] links in a note, in order, without repeats
+    static func linkKeys(in text: String) -> [String] {
+        let ns = text as NSString
+        var seen = Set<String>()
+        return linkPattern.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            .map { ns.substring(with: $0.range(at: 1)) }
+            .filter { seen.insert($0).inserted }
+    }
+
+    /// where the #tags are in a text (shown in blue in the note boxes)
+    static func tagRanges(in text: String) -> [NSRange] {
+        tagPattern.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)).map { $0.range }
     }
 
     /// does this text carry #tag (or a nested #tag/sub)?
@@ -5344,16 +5371,31 @@ enum Marginalia {
 /// The notes column beside the PDF: every highlight with its note, in page order.
 struct MarginColumn: View {
     @ObservedObject var viewer: Viewer
+    /// the Links panel instead of the notes
+    @State private var showLinks = false
     var body: some View {
         VStack(spacing: 0) {
-            // header: title + open the paper note
+            // header: title, and the switch between notes and links
             HStack(spacing: 6) {
-                Text("Highlights & Notes").font(.headline)
+                Text(showLinks ? "Links" : "Highlights & Notes").font(.headline)
                 Spacer()
+                Picker("", selection: $showLinks) {
+                    Text("Notes").tag(false)
+                    Text("Links").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .help("Notes: your highlights and notes. Links: papers your notes link to with @, and notes elsewhere that link here.")
             }
             .padding(.horizontal, 12)
             .padding(.top, 9)
             .padding(.bottom, 4)
+
+            if showLinks {
+                Divider()
+                LinksPanel(viewer: viewer)
+            } else {
 
             // legend: the two kinds of highlight
             HStack(spacing: 14) {
@@ -5434,6 +5476,7 @@ struct MarginColumn: View {
                 Label("Select text, then press H to highlight it", systemImage: "highlighter")
                 Label("Tick Essential for the passages that matter most", systemImage: "checkmark.square")
                 Label("Type #tags in a note; click one to see them all", systemImage: "number")
+                Label("Type @ and a name in a note to link another paper", systemImage: "link")
                 Label("Type a note under a highlight. It saves itself", systemImage: "square.and.pencil")
                 Label("Click a card to see its passage in the PDF", systemImage: "arrow.turn.down.right")
                 Label("Trash button removes a highlight and its note", systemImage: "trash")
@@ -5443,8 +5486,145 @@ struct MarginColumn: View {
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
+            }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        // a new highlight's note to type in: back to the notes
+        .onChange(of: viewer.focusNoteID) { id in if id != nil { showLinks = false } }
+    }
+}
+
+/// Links between papers, made by typing @ in a note: the papers this paper's notes link to, and the notes in other
+/// papers that link to this one. Click one to open that paper (at the note, for links in).
+struct LinksPanel: View {
+    @ObservedObject var viewer: Viewer
+    @State private var incoming: [NoteRow] = []
+    @State private var loading = false
+
+    struct Out: Identifiable {
+        let id: String           // key + the note's position
+        let key: String
+        let note: MarginNote?    // nil: the link is in "About this paper"
+        let text: String
+    }
+
+    private var thisKey: String? { viewer.path.flatMap { Library.shared.bib.entry(forPath: $0)?.key } }
+
+    /// [[@key]] links in this paper's notes (read from the PDF as it is now)
+    private var outgoing: [Out] {
+        var out: [Out] = []
+        for (k, key) in Marginalia.linkKeys(in: viewer.summary).enumerated() {
+            out.append(Out(id: "s\(k)-\(key)", key: key, note: nil, text: viewer.summary))
+        }
+        for (i, n) in viewer.notes.enumerated() {
+            let text = BookMarks.splitContents(n.annotation.contents ?? "").note
+            for key in Marginalia.linkKeys(in: text) { out.append(Out(id: "\(i)-\(key)", key: key, note: n, text: text)) }
+        }
+        return out
+    }
+
+    private func entry(_ key: String) -> BibEntry? {
+        Library.shared.bib.entries.first { $0.inLibrary && $0.key == key } ?? Library.shared.bib.entries.first { $0.key == key }
+    }
+
+    private func short(_ text: String) -> String {
+        let one = text.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
+        return one.count > 140 ? String(one.prefix(137)) + "…" : one
+    }
+
+    private func load() {
+        guard let key = thisKey else { incoming = []; return }
+        loading = true
+        let here = viewer.path
+        Library.shared.notesLinking(to: key) { rows in
+            incoming = rows.filter { $0.filePath != here }
+            loading = false
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("This paper links to").font(.subheadline.weight(.semibold))
+                let outs = outgoing
+                if outs.isEmpty {
+                    Text("No links yet. In a note, type @ and a few letters of an author, title or key, then press Return.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(outs) { o in
+                    let e = entry(o.key)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Button {
+                            if let f = e?.file { Library.shared.openLinked(path: f, page: 0) }
+                            else { Library.shared.showFlash("No PDF for @\(o.key)") }
+                        } label: {
+                            Text(e.map { "\($0.shortCite) \($0.title)" } ?? "@\(o.key)")
+                                .multilineTextAlignment(.leading)
+                        }
+                        .buttonStyle(.link)
+                        .help(e?.file == nil ? "@\(o.key) has no PDF in your library" : "Open this paper")
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            if let n = o.note {
+                                Button(n.pageLabel.isEmpty ? "Your note" : "Your note, p. \(n.pageLabel)") { viewer.reveal(n) }
+                                    .buttonStyle(.link)
+                                    .help("Show this note's passage here")
+                            } else {
+                                Text("About this paper")
+                            }
+                            Text("· " + short(o.text)).foregroundStyle(.secondary)
+                        }
+                        .font(.caption)
+                    }
+                }
+
+                Divider()
+                Text("Linked from").font(.subheadline.weight(.semibold))
+                if thisKey == nil {
+                    Text("This PDF has no citation key, so nothing can link to it yet.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if incoming.isEmpty {
+                    Text(loading ? "Looking…" : "No notes in other papers link here yet.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(incoming, id: \.rowid) { r in
+                    let e = Library.shared.bib.entry(forPath: r.filePath)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Button {
+                            Library.shared.openLinked(path: r.filePath, page: r.page + 1)
+                        } label: {
+                            Text(e.map { "\($0.shortCite) \($0.title)" } ?? (r.filePath as NSString).lastPathComponent)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .buttonStyle(.link)
+                        .help("Open that paper at this note")
+                        Text((r.label.isEmpty ? "" : "p. \(r.label) · ") + short(r.comment))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+        }
+        .onAppear { load() }
+        .onChange(of: viewer.path) { _ in load() }
+        .onChange(of: viewer.docGen) { _ in load() }
+    }
+}
+
+extension Library {
+    /// Notes in the search index that link to a paper with [[@key]] (highlights' notes and "About this paper").
+    func notesLinking(to key: String, done: @escaping ([NoteRow]) -> Void) {
+        let link = "[[@\(key)]]"
+        let query = "\"" + key.replacingOccurrences(of: "\"", with: "") + "\""
+        readQ.async {
+            let rows = self.reader.searchNotes(query).filter { !$0.filePath.isEmpty && $0.comment.contains(link) }
+            DispatchQueue.main.async { done(rows) }
+        }
+    }
+
+    /// Opens a paper at a page (1-based; 0 = where it opens normally), as a pdfsearch:// link would.
+    func openLinked(path: String, page: Int) {
+        linkRequest = LinkRequest(path: path, page: page, n: (linkRequest?.n ?? 0) + 1)
     }
 }
 
@@ -5453,7 +5633,7 @@ struct SummaryBox: View {
     @ObservedObject var viewer: Viewer
     @State private var text = ""
     @State private var loaded = false
-    @FocusState private var focused: Bool
+    @State private var focused = false
 
     private var boxHeight: CGFloat {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -5467,10 +5647,7 @@ struct SummaryBox: View {
             Label("About this paper", systemImage: "doc.text")
                 .font(.subheadline.weight(.semibold))
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $text)
-                    .font(.body)
-                    .scrollContentBackground(.hidden)
-                    .focused($focused)
+                NoteTextView(text: $text, focused: $focused)
                     .padding(4)
                 if text.isEmpty {
                     Text("Summary, main argument, how you might use it…")
@@ -5500,7 +5677,7 @@ struct NoteCard: View {
     @State private var loaded = false
     @State private var editingQuote = false
     @State private var quoteText = ""
-    @FocusState private var focused: Bool
+    @State private var focused = false
 
     /// a highlight on a photographed page: its text was read from the picture, so it can be corrected
     private var fromPhoto: Bool { note.annotation.page.map(PageLabels.isPhotoPage) ?? false }
@@ -5561,10 +5738,7 @@ struct NoteCard: View {
                     .textSelection(.enabled)
             }
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $text)
-                    .font(.body)
-                    .scrollContentBackground(.hidden)
-                    .focused($focused)
+                NoteTextView(text: $text, focused: $focused)
                     .padding(4)
                 if text.isEmpty {
                     Text("Write a note…")
@@ -5610,6 +5784,287 @@ struct NoteCard: View {
         .onChange(of: text) { t in if loaded { viewer.updateComment(note, t) } }
         .onChange(of: viewer.focusNoteID) { id in
             if id == note.id { DispatchQueue.main.async { focused = true; viewer.focusNoteID = nil } }
+        }
+    }
+}
+
+
+// MARK: - The note box: #tags and [[@key]] links in blue, @ lists papers to link to
+
+/// The text view inside a note box. Typing @ followed by a letter or two lists the papers in library.bib that match
+/// (by key, author, title or year) just under the @; ↑ ↓ choose, Return or Tab (or a click) put in a `[[@key]]` link,
+/// Escape closes the list. The list is a popover, so it always stays on screen.
+final class NoteNSTextView: NSTextView, NSTableViewDataSource, NSTableViewDelegate {
+    /// papers for what's typed after @: the key, and "Author (Year) Title"
+    var papers: ((String) -> [(key: String, label: String)])?
+    var onFocus: ((Bool) -> Void)?
+    private var shown: [(key: String, label: String)] = []
+    private var popover: NSPopover?
+    private var table: NSTableView?
+    private let rowHeight: CGFloat = 22
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocus?(true) }
+        return ok
+    }
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { closeList(); onFocus?(false) }
+        return ok
+    }
+
+    /// The @word being typed: from an @ that starts a word up to the cursor ("@ghaz"); nil otherwise.
+    var atWord: NSRange? {
+        let sel = selectedRange()
+        guard sel.length == 0, sel.location > 0 else { return nil }
+        let ns = string as NSString
+        var i = sel.location
+        while i > 0 {
+            let c = ns.character(at: i - 1)
+            if c == 64 {   // @
+                if i - 1 > 0 {
+                    let before = ns.character(at: i - 2)
+                    guard let u = Unicode.Scalar(before),
+                          CharacterSet.whitespacesAndNewlines.contains(u) || "(\"'“‘".unicodeScalars.contains(u) else { return nil }
+                }
+                return NSRange(location: i - 1, length: sel.location - (i - 1))
+            }
+            guard let u = Unicode.Scalar(c), CharacterSet.alphanumerics.contains(u) || u == "-" || u == "_" else { return nil }
+            i -= 1
+        }
+        return nil
+    }
+
+    var listShown: Bool { popover?.isShown == true }
+
+    /// Shows, updates or hides the list of papers for the @word being typed.
+    func updateList() {
+        guard let w = atWord, w.length > 1, let papers = papers, let win = window else { closeList(); return }
+        let q = (string as NSString).substring(with: NSRange(location: w.location + 1, length: w.length - 1))
+        let found = papers(q)
+        guard !found.isEmpty else { closeList(); return }
+        shown = found
+        let t = table ?? makeList()
+        t.reloadData()
+        t.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        t.scrollRowToVisible(0)
+        popover?.contentSize = NSSize(width: 470, height: CGFloat(min(found.count, 8)) * (rowHeight + 2) + 8)
+        // just under the @
+        let onScreen = firstRect(forCharacterRange: NSRange(location: w.location, length: 1), actualRange: nil)
+        var r = convert(win.convertFromScreen(onScreen), from: nil)
+        if r.width < 1 { r.size.width = 1 }
+        if listShown { popover?.positioningRect = r }
+        else { popover?.show(relativeTo: r, of: self, preferredEdge: .maxY) }
+    }
+
+    func closeList() {
+        if listShown { popover?.close() }
+        shown = []
+    }
+
+    private func makeList() -> NSTableView {
+        let t = NSTableView(frame: NSRect(x: 0, y: 0, width: 470, height: 180))
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("paper"))
+        col.width = 460
+        t.addTableColumn(col)
+        t.headerView = nil
+        t.rowHeight = rowHeight
+        t.refusesFirstResponder = true      // the keyboard stays in the note
+        t.dataSource = self
+        t.delegate = self
+        t.target = self
+        t.action = #selector(listClicked(_:))
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 470, height: 180))
+        scroll.documentView = t
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        let vc = NSViewController()
+        vc.view = scroll
+        let p = NSPopover()
+        p.contentViewController = vc
+        p.behavior = .applicationDefined
+        p.animates = false
+        popover = p
+        table = t
+        return t
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row < shown.count else { return nil }
+        let f = NSTextField(labelWithString: "")
+        let a = NSMutableAttributedString(string: shown[row].label,
+                                          attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor])
+        a.append(NSAttributedString(string: "   @" + shown[row].key,
+                                    attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
+        f.attributedStringValue = a
+        f.lineBreakMode = .byTruncatingTail
+        return f
+    }
+
+    @objc private func listClicked(_ sender: Any?) {
+        guard let r = table?.clickedRow, r >= 0 else { return }
+        pick(r)
+    }
+
+    private func move(_ by: Int) {
+        guard let t = table, !shown.isEmpty else { return }
+        let r = min(shown.count - 1, max(0, t.selectedRow + by))
+        t.selectRowIndexes(IndexSet(integer: r), byExtendingSelection: false)
+        t.scrollRowToVisible(r)
+    }
+
+    /// Puts in a link to the chosen paper in place of the @word.
+    private func pick(_ row: Int) {
+        guard row >= 0, row < shown.count, let w = atWord else { closeList(); return }
+        let link = "[[@\(shown[row].key)]]"
+        closeList()
+        if shouldChangeText(in: w, replacementString: link) {
+            replaceCharacters(in: w, with: link)
+            didChangeText()
+        }
+        window?.makeFirstResponder(self)
+    }
+
+    override func doCommand(by selector: Selector) {
+        if listShown, let t = table {
+            switch selector {
+            case #selector(moveDown(_:)): move(1); return
+            case #selector(moveUp(_:)): move(-1); return
+            case #selector(insertNewline(_:)), #selector(insertTab(_:)): pick(max(0, t.selectedRow)); return
+            case #selector(cancelOperation(_:)): closeList(); return
+            default: break
+            }
+        }
+        super.doCommand(by: selector)
+    }
+}
+
+struct NoteTextView: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var focused: Bool
+    var font: NSFont = .systemFont(ofSize: NSFont.systemFontSize)
+
+    private static let linkPattern = try! NSRegularExpression(pattern: "\\[\\[@[^\\]\\s]+\\]\\]")
+
+    /// Where the #tags and [[@key]] links are in a text (shown in blue).
+    static func blueRanges(_ text: String) -> [NSRange] {
+        let full = NSRange(location: 0, length: (text as NSString).length)
+        return Marginalia.tagRanges(in: text) + linkPattern.matches(in: text, range: full).map { $0.range }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let tv = NoteNSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        tv.minSize = NSSize(width: 0, height: 0)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.containerSize = NSSize(width: 200, height: CGFloat.greatestFiniteMagnitude)
+        tv.textContainer?.widthTracksTextView = true
+        tv.textContainerInset = NSSize(width: 0, height: 2)
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = true
+        tv.drawsBackground = false
+        tv.font = font
+        tv.textColor = .textColor
+        tv.string = text
+        tv.delegate = context.coordinator
+        tv.papers = { Library.shared.linkablePapers($0) }
+        tv.onFocus = { [weak coordinator = context.coordinator] on in
+            coordinator?.hasFocus = on
+            DispatchQueue.main.async {
+                guard let c = coordinator, c.parent.focused != on else { return }
+                c.parent.focused = on
+            }
+        }
+        scroll.documentView = tv
+        context.coordinator.textView = tv
+        context.coordinator.recolor()
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = context.coordinator.textView else { return }
+        if tv.string != text && !tv.hasMarkedText() {
+            tv.string = text
+            context.coordinator.recolor()
+        }
+        // asked to take the keyboard (a new highlight's note): only when that's new, so a click elsewhere isn't undone
+        if focused && !context.coordinator.hasFocus {
+            context.coordinator.hasFocus = true
+            DispatchQueue.main.async {
+                if let w = tv.window, w.firstResponder !== tv { w.makeFirstResponder(tv) }
+            }
+        } else if !focused {
+            context.coordinator.hasFocus = tv.window?.firstResponder === tv
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: NoteTextView
+        weak var textView: NoteNSTextView?
+        /// whether the text view has the keyboard (kept here at once; the binding follows a moment later)
+        var hasFocus = false
+        init(_ parent: NoteTextView) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = textView else { return }
+            if parent.text != tv.string { parent.text = tv.string }
+            recolor()
+            // typing after an @: show the papers that match (the list follows each keystroke)
+            tv.updateList()
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            // the cursor moved away from the @word: the list goes
+            if let tv = textView, tv.listShown { tv.updateList() }
+        }
+
+        /// #tags and links blue, everything else in the normal text colour.
+        func recolor() {
+            guard let tv = textView, let storage = tv.textStorage, !tv.hasMarkedText() else { return }
+            let full = NSRange(location: 0, length: storage.length)
+            storage.beginEditing()
+            storage.setAttributes([.font: parent.font, .foregroundColor: NSColor.textColor], range: full)
+            for r in NoteTextView.blueRanges(storage.string) where NSMaxRange(r) <= storage.length {
+                storage.addAttribute(.foregroundColor, value: NSColor.systemBlue, range: r)
+            }
+            storage.endEditing()
+            tv.typingAttributes = [.font: parent.font, .foregroundColor: NSColor.textColor]
+        }
+    }
+}
+
+extension Library {
+    /// Papers to link a note to: library.bib entries whose key, authors, title or year begin with each typed word.
+    /// Those whose key starts with the first word come first.
+    func linkablePapers(_ query: String, limit: Int = 12) -> [(key: String, label: String)] {
+        let words = BibIndex.fold(query).split(separator: " ").map(String.init)
+        guard let first = words.first else { return [] }
+        let b = bib
+        var byKey: [Int] = [], others: [Int] = []
+        for (i, e) in b.entries.enumerated() where e.inLibrary && i < b.searchBlobs.count {
+            guard Library.entryMatches(b.searchBlobs[i], words) else { continue }
+            if e.key.lowercased().hasPrefix(first) { byKey.append(i) } else { others.append(i) }
+            if byKey.count >= limit { break }
+        }
+        return (byKey + others).prefix(limit).map { i -> (key: String, label: String) in
+            let e = b.entries[i]
+            var title = e.title.replacingOccurrences(of: "\n", with: " ")
+            if title.count > 70 { title = String(title.prefix(67)) + "…" }
+            return (key: e.key, label: "\(e.shortCite)  \(title)")
         }
     }
 }
