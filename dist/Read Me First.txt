@@ -35,8 +35,8 @@ GET STARTED
   are instant. You can also drag any folder of PDFs into the window.
 - Type words in the search box. Click a result to see the PDF with the matches marked.
 - Select a passage and press H to highlight it. Type a note in the box that appears beside it.
-- Your bibliography is a plain library.bib file in the Papers folder (or your Obsidian vault,
-  if you have one). Shift-Command-C copies a citation for the open paper.
+- Your bibliography is a plain library.bib file in the Papers folder. Shift-Command-C copies a
+  citation for the open paper. Click Writing at the top of the window to write your drafts.
 - The full guide is in Extras > "PDF Search Guide.pdf".
 
 Your PDFs stay where they are. PDF Search never moves or copies them. It only changes a PDF

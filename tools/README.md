@@ -22,7 +22,7 @@ python3 tools/import_zotero.py ~/Zotero ~/Papers/Library ~/Papers/library.bib ~/
 
 1. your Zotero data folder (contains `zotero.sqlite` and `storage/`)
 2. where to copy the PDFs
-3. where to write `library.bib` (if you use Obsidian: `~/Obsidian\ Vault/library.bib`)
+3. where to write `library.bib` (normally `~/Papers/library.bib`)
 4. the PDF folder again, as written into `library.bib` (normally the same as 2)
 
 It can be stopped and re-run: finished PDFs are skipped. An existing `library.bib` is kept as `library.bib.before-import`.

@@ -29,7 +29,7 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 - **Click a card** to jump to its passage in the PDF (it's briefly outlined).
 - **About this paper** (top of the column) is for notes on the whole paper.
 - Add **#tags** to a note (e.g. `#improvisation`) to group ideas across papers. Click a tag to see every note with it. Tags turn blue as you type.
-- Type **@** and a few letters of an author, title or key to link another paper. ↑ ↓ choose, Return puts in `[[@key]]`. The **Links** tab (beside Notes) lists the papers this one links to and the notes elsewhere that link to it; click one to open it.
+- Type **@** and a few letters of an author, title or key to cite another paper. ↑ ↓ choose, Return puts in `[@key]`. The **Links** tab (beside Notes) lists the papers this one cites and the notes elsewhere that cite it; click one to open it.
 - Everything is saved **inside the PDF**, as standard PDF comments, so Preview and other apps see it too.
 
 ---
@@ -45,24 +45,20 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 
 ---
 
-## 4. Every annotated paper gets a note in Obsidian
+## 4. Write your paper here
 
-![The paper's note in Obsidian: title, citation key, an Essential section with quotes, page links and the note, then Interesting](docs/guide/06-obsidian.jpg)
-
-- For every paper you annotate, PDF Search keeps a Markdown note, `@key.md`: **Essential** passages first, then **Interesting**, each with your notes.
-- Each quote has a **p. 2** link that opens the PDF at that page, and a citation `[@key, p. 2]` you can paste into your writing.
-- **Open in Obsidian** (toolbar, ⌥⌘O) jumps to a paper's note. Write your own thoughts under **Notes**, and PDF Search never changes them.
-- **No Obsidian?** The notes are plain Markdown in `~/Papers/Notes`; any notes app or text editor can open them.
+- Click **Writing** at the top of the window (⌘2). **Reading** (⌘1) takes you back to your papers.
+- **⌘N** starts a note. Your notes are plain Markdown files in a `Writing` folder next to your Papers folder, listed newest first, with a search box. They save as you type.
+- Type **@** and a few letters to cite a paper: `[@key]`. Add a page by hand: `[@key, p. 12]`. **⌘-click** a citation to open the paper at that page.
+- While reading, the **Insert** button on a highlight's card puts `“the passage” [@key, p. 2]` into your draft, where the cursor was.
+- **⌘B** bold, **⌘I** italic. The file keeps plain Markdown (`**bold**`, `*italic*`), ready for Pandoc.
 
 ---
 
 ## 5. Cite it
 
-![The Copy Citation menu: [@key] for Obsidian/Pandoc, [[@key]] for a link to the paper's note, \cite{key} for LaTeX/Overleaf, or the key](docs/guide/05-copy-citation.jpg)
-
 **Copy Citation** (toolbar) copies, then you paste:
-- `[@key]`: a citation in Obsidian or any Markdown + Pandoc document
-- `[[@key]]`: a link to the paper's note in Obsidian (e.g. in a project note)
+- `[@key]`: a citation in any Markdown + Pandoc document
 - `\cite{key}`: a citation in LaTeX or Overleaf
 
 All of them use one plain bibliography file, `library.bib`.
@@ -90,7 +86,7 @@ Photograph the pages you've marked, and they become part of your library. Nothin
 - With an API key in **Settings**, the cover goes first wherever it came in your photos, cut out and kept in its own colours, a back cover goes last, and every page is checked so that none ends up upside down or on its side.
 - **A yellow streak in the margin** beside underlined lines becomes a highlight. Underlines with no yellow are left alone.
 - **Big pen parentheses** around a word or phrase turn it into a #tag, like `#control-of-affects`. If it isn't inside a highlight, it gets a small highlight of its own. Tags are read from the page, so one can be wrong; edit the note to fix it.
-- The text beside each highlight was read from the photo, so a word can be wrong. Select it to copy it, or click **Edit** on the card to correct it. Search and your paper notes use your correction.
+- The text beside each highlight was read from the photo, so a word can be wrong. Select it to copy it, or click **Edit** on the card to correct it. Search and quotes use your correction.
 
 **Want exact quotes?** Add an Anthropic API key in **Settings**, and Claude reads each page for exact text, handwriting, parentheses and page numbers. Your photos are sent to Anthropic, and use is billed to that key. Without a key, everything stays on your Mac.
 
@@ -114,6 +110,6 @@ Click **README** at the bottom of the results list (or **Help ▸ PDF Search REA
 
 **What's new in your library?** **Search in ▸ Recently Added** (⇧⌘D) lists it, newest first.
 
-**Papers for what you're writing:** click the bookmark under a paper's picture, or press ⌘D while reading it. **Search in ▸ Bookmarked** (⇧⌘B) lists them. They're kept as links in `Bookmarks.md` in your Obsidian vault; click again, or delete the line there, to remove a bookmark.
+**Papers for what you're writing:** click the bookmark under a paper's picture, or press ⌘D while reading it. **Search in ▸ Bookmarked** (⇧⌘B) lists them. They're kept in `Bookmarks.md` in your Papers folder, one `[@key]` per line; click again, or delete the line there, to remove a bookmark.
 
 More detail: the [README](README.md) and [Developer Notes](dist/Developer%20Notes.md).

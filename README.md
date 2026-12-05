@@ -35,7 +35,7 @@ That's it. 🎉 **See what it does: the [visual quick start](GUIDE.md).** Everyt
 
 ---
 
-A small, native Mac app for reading and citing research PDFs: full-text search across all of them, notes in the margins, and a plain BibTeX bibliography. A lightweight alternative to DEVONthink and Zotero for people who want one simple tool.
+A small, native Mac app for reading, citing and writing about research PDFs: full-text search across all of them, notes in the margins, a plain BibTeX bibliography, and a place to write your drafts. A lightweight alternative to DEVONthink and Zotero for people who want one simple tool.
 
 <img src="dist/icon.png" width="96" align="right" alt="">
 
@@ -45,23 +45,18 @@ A small, native Mac app for reading and citing research PDFs: full-text search a
 - **Search everything.** Every word of every PDF in your `~/Papers` folder, as you type, with snippets and page counts. Separate words must all be in the PDF, anywhere in it (`accessible design`); put an exact phrase in quotes (`"accessible design"`). Capitals and accents are ignored. The best match comes first: papers whose title, authors or year hold your words, then papers with your words side by side, then the rest. Little words (the, at, of…) are left out unless quoted, and a name one letter off still finds the paper (`Blaser` finds Blasser). Search one folder or all of them. To fix a paper's author, title or year, right-click it ▸ **Edit Details…**.
 - **See them.** Each result shows a thumbnail of the PDF's first page; books show their real cover, from Open Library or Google Books.
 - **Read.** Click a result and the PDF opens at the first match, with every match marked. ⌘G steps through them, and ⌘F finds within the open PDF.
-- **Write in the margins.** Select a passage and press **H**. It's highlighted, and a note box opens in the notes column beside the PDF. Every highlight has a note box, which saves as you type. Tick **Essential** on the few passages that matter most (they turn red-pink; the rest stay yellow). Add **#tags** to notes to group ideas across papers: click a tag to see every note with it (Obsidian sees the same tags). Tags show in blue as you type. Type **@** and a few letters of an author, title or key to link another paper: pick it from the list and a `[[@key]]` link goes in. The **Links** tab beside Notes shows the papers this paper's notes link to, and the notes in other papers that link here. Clicking a note card briefly outlines its passage in the PDF. Each highlight has a clear Remove button. An **About this paper** box holds notes on the whole paper. Notes are saved *inside the PDF* as standard comments, so Preview, Acrobat and other apps see them too, and they're searchable.
-- **Cite.** PDFs are matched to entries in a plain `library.bib`, so results show real titles and authors. **Copy Citation ▾** copies `[@cascone2000aesthetics]` (Markdown/Pandoc, ⇧⌘C), `[[@cascone2000aesthetics]]` (a link to the paper's note in Obsidian) or `\cite{cascone2000aesthetics}` (LaTeX/Overleaf, ⌥⇧⌘C). Books you don't have as PDFs live in the same bibliography.
-- **Projects live in your notes app.** For each thing you're writing, keep a note with `[[@key]]` links to its papers; in Obsidian, backlinks show which projects a paper belongs to.
-- **Search your own notes.** **Search in ▸ My Notes** (⇧⌘F) searches only what you've written: highlighted passages, your notes on them, paper summaries, and your own writing in the paper notes. Each note is a result; click one to jump to it in the PDF, or right-click → *Copy Quote with Citation* for `“…” [@key, p. 12]`. Ordinary searches also show any of your notes that match.
+- **Write in the margins.** Select a passage and press **H**. It's highlighted, and a note box opens in the notes column beside the PDF. Every highlight has a note box, which saves as you type. Tick **Essential** on the few passages that matter most (they turn red-pink; the rest stay yellow). Add **#tags** to notes to group ideas across papers: click a tag to see every note with it. Tags show in blue as you type. Type **@** and a few letters of an author, title or key to cite another paper: pick it from the list and a `[@key]` citation goes in. The **Links** tab beside Notes shows the papers this paper's notes cite, and the notes in other papers that cite this one. Clicking a note card briefly outlines its passage in the PDF. Each highlight has a clear Remove button. An **About this paper** box holds notes on the whole paper. Notes are saved *inside the PDF* as standard comments, so Preview, Acrobat and other apps see them too, and they're searchable.
+- **Cite.** PDFs are matched to entries in a plain `library.bib`, so results show real titles and authors. **Copy Citation ▾** copies `[@cascone2000aesthetics]` (Markdown/Pandoc, ⇧⌘C) or `\cite{cascone2000aesthetics}` (LaTeX/Overleaf, ⌥⇧⌘C). Books you don't have as PDFs live in the same bibliography.
+- **Write here.** Click **Writing** at the top of the window (⌘2; **Reading** is ⌘1) for your notes and drafts: plain Markdown files in a `Writing` folder next to your Papers folder. Type **@** to cite a paper as `[@key]`; ⌘-click a citation to open the paper at the page cited. The **Insert** button on a highlight's card puts `“the passage” [@key, p. 12]` into your draft at the cursor. ⌘B and ⌘I for bold and italic (saved as Markdown `**…**` and `*…*`). Saves as you type, with a word count and a search box over your notes.
+- **Search your own notes.** **Search in ▸ My Notes** (⇧⌘F) searches only what you've written: highlighted passages, your notes on them, and paper summaries. Each note is a result; click one to jump to it in the PDF, or right-click → *Copy Quote with Citation* for `“…” [@key, p. 12]`. Ordinary searches also show any of your notes that match.
 - **Pick up where you left off.** **Search in ▸ Recently Edited** (⇧⌘E) lists the papers you've highlighted or written notes in, newest first. **Recently Added** (⇧⌘D) lists what's new in your library.
-- **Bookmark the papers you're writing with.** Click the bookmark under a paper's picture (or press ⌘D while reading it). **Search in ▸ Bookmarked** (⇧⌘B) lists them, and typing searches just those. Bookmarks are kept as `[[@key]]` links in `Bookmarks.md` at the top of your Obsidian vault (or in the notes folder); click again, or delete the line there, to remove one.
-- **Simple toolbar.** Just **Copy Citation**, **Open in Obsidian**, **Notes** and **•••**, plus ‹ › while searching. A **README** link under the results (or Help ▸ PDF Search README, ⌘?) explains the workflow on one page. Drag the dividers to resize the results and notes columns.
-- **Notes that turn into writing.** For every PDF you annotate, PDF Search keeps a Markdown note (`@key.md`) with each quote (Essential passages first), a page-cited reference (`[@key, p. 12]`), a link back to that page, and your note. Write your own thoughts below; they're never overwritten.
+- **Bookmark the papers you're writing with.** Click the bookmark under a paper's picture (or press ⌘D while reading it). **Search in ▸ Bookmarked** (⇧⌘B) lists them, and typing searches just those. Bookmarks are kept in `Bookmarks.md` in your Papers folder, one `[@key]` per line; click again, or delete the line there, to remove one.
+- **Simple toolbar.** **Reading | Writing** in the middle; **Copy Citation**, **Notes** and **•••** while reading, plus ‹ › while searching. A **README** link under the results (or Help ▸ PDF Search README, ⌘?) explains the workflow on one page. Drag the dividers to resize the results and notes columns.
+- **Big PDFs stay quick.** Highlights are saved in the background, so a 300-page book doesn't stop the window while it's written.
 
-**Portable.** File paths in `library.bib` and the notes are relative to the Papers folder, so the whole library can move to another Mac or an external drive.
+**Portable.** File paths in `library.bib` are relative to the Papers folder, so the whole library can move to another Mac or an external drive.
 
-### Using it with Obsidian (optional)
-
-- **First launch:** if you use Obsidian, PDF Search offers to use your vault. Say yes, and it keeps a note for every paper you annotate in `<your vault>/Literature/@key.md` and puts `library.bib` in the vault. Later: **Settings (⌘,) ▸ Obsidian vault**.
-- **In each paper note:** your highlights (Essential first), your notes, `[@key, p. 12]` citations, and **p. 12** links that open the PDF at that page in PDF Search. Write your own thoughts under `## Notes`; PDF Search never touches them.
-- **Linking and tags:** **Open in Obsidian** (⌥⌘O) jumps to a paper's note. **Copy Citation ▸ [[@key]]** links a paper from any note (e.g. a project note). **#tags** in your highlight notes show up in Obsidian's Tags panel.
-- **No Obsidian?** Everything still works: notes go to `~/Papers/Notes` and `library.bib` to `~/Papers`, as plain Markdown and BibTeX for any app.
+**Plain files, no other app needed.** Your papers, `library.bib`, `Bookmarks.md` and your writing are ordinary PDF, BibTeX and Markdown files. (Before 2.17, PDF Search wrote a note per paper into an Obsidian vault; it no longer does, and on first start it moves `library.bib` and `Bookmarks.md` out of a vault into the Papers folder.)
 
 It's one Swift file (SwiftUI + PDFKit + SQLite full-text search). The only other code is Mozilla's Readability.js (in `Readability/`, Apache 2.0), used unchanged for web pages. Requires macOS 13 or later.
 
@@ -86,7 +81,10 @@ Because you build it yourself, macOS doesn't show the "unverified developer" war
 ```
 ~/Papers/
 ├── Library/        ← your own papers, ideally named by citation key (cascone2000aesthetics.pdf)
+├── library.bib     ← your bibliography
+├── Bookmarks.md    ← your bookmarks, one [@key] per line
 └── …               ← any other folders of PDFs (conference proceedings, course readings…)
+~/Writing/          ← your notes and drafts (Markdown), next to the Papers folder
 ```
 
 PDF Search indexes `~/Papers` automatically. Each folder inside it can be searched on its own with the "Search in" menu. You can also drag any other folder into the window.
@@ -122,16 +120,18 @@ PDF Search indexes `~/Papers` automatically. Each folder inside it can be search
 | ⌘L | add a web page (paste its address) |
 | ⌘R | rescan folders |
 | ⌘0 | zoom to fit |
-| ⌥⌘O | open the paper's Markdown note (in Obsidian if you use it; created if needed) |
-| ⌘, | settings: papers folder, `library.bib` location, notes folder |
+| ⌘1 / ⌘2 | Reading / Writing |
+| ⌘N | a new note in Writing |
+| ⌘B / ⌘I | bold / italic in Writing |
+| ⌘, | settings: papers folder, `library.bib` location, Writing folder |
 
 More detail is in **[PDF Search Guide.pdf](dist/PDF%20Search%20Guide.pdf)**. To try it quickly, drag the `test-pdfs` folder in and search for `glitch`.
 
 ## Writing with it
 
-- **Markdown (Obsidian, iA Writer, any editor) + Pandoc:** cite with `[@key]`, then export with `pandoc paper.md --citeproc --bibliography ~/Papers/library.bib -o paper.pdf` (or `.docx`). Add `--csl apa.csl` for a specific style.
+- **Markdown + Pandoc:** write in **Writing** (or any editor), cite with `[@key]`, then export with `pandoc paper.md --citeproc --bibliography ~/Papers/library.bib -o paper.pdf` (or `.docx`). Add `--csl apa.csl` for a specific style.
 - **LaTeX / Overleaf:** upload `library.bib` and cite with `\cite{key}`.
-- The `@key.md` paper notes already contain your quotes with page-cited references, ready to paste into a draft.
+- **Quotes:** the **Insert** button on a highlight (or right-click a note ▸ *Copy Quote with Citation*) gives `“the passage” [@key, p. 12]`.
 
 ## Repository layout
 

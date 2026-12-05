@@ -33,6 +33,12 @@ struct PDFSearchApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("New Note") {
+                    lib.page = .writing
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { Writing.shared.newNote() }
+                }
+                .keyboardShortcut("n")
+                Divider()
                 Button("Add Paper (PDF)…") { lib.choosePapers() }
                     .keyboardShortcut("o")
                 Button("Add Book or Chapter…") { lib.requestAdd([nil]) }
@@ -44,31 +50,47 @@ struct PDFSearchApp: App {
                 Divider()
                 Button("Rescan Folders") { lib.refresh() }
                     .keyboardShortcut("r")
-                Button(Marginalia.notesInVault ? "Open Paper Note in Obsidian" : "Open Paper Note") { lib.openNoteRequest += 1 }
-                    .keyboardShortcut("o", modifiers: [.command, .option])
-                Button("Write Notes for All Annotated PDFs") { lib.exportAllMarginalia() }
                 Button("Set Printed Page Number…") { Viewer.current?.askPageNumber() }
                 Button("Number Pages Without Numbers…") { lib.askUnnumbered() }
                 Button("Open Book Photos Folder") { lib.openPhotoInbox() }
                 Button("Clear Index…") { lib.confirmClear() }
             }
             CommandGroup(replacing: .undoRedo) {
-                Button("Undo") { Viewer.current?.undoLast() }
+                Button("Undo") {
+                    if let v = Viewer.current, !Writing.shared.editorShown { v.undoLast() } else { NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) }
+                }
                     .keyboardShortcut("z")
-                Button("Redo") { Viewer.current?.redoLast() }
+                Button("Redo") {
+                    if let v = Viewer.current, !Writing.shared.editorShown { v.redoLast() } else { NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) }
+                }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .help) {
                 Button("PDF Search README") { lib.readmeRequest += 1 }
                     .keyboardShortcut("?", modifiers: .command)
             }
+            CommandMenu("Format") {
+                Button("Bold") { Writing.shared.editor?.toggleMarkup("**") }
+                    .keyboardShortcut("b")
+                    .disabled(lib.page != .writing)
+                Button("Italic") { Writing.shared.editor?.toggleMarkup("*") }
+                    .keyboardShortcut("i")
+                    .disabled(lib.page != .writing)
+            }
             CommandGroup(before: .toolbar) {
+                Button("Reading") { lib.page = .reading }
+                    .keyboardShortcut("1")
+                Button("Writing") { lib.page = .writing }
+                    .keyboardShortcut("2")
+                Divider()
                 Button("Zoom to Fit") { lib.zoomRequest += 1 }
                     .keyboardShortcut("0", modifiers: .command)
                 Divider()
             }
             CommandGroup(replacing: .textEditing) {
-                Button("Find in This PDF…") { lib.findRequest += 1 }
+                Button("Find…") {
+                    if Writing.shared.editorShown { Writing.shared.showFind() } else { lib.findRequest += 1 }
+                }
                     .keyboardShortcut("f")
                 Button("Search My Notes") { lib.scope = Library.myNotesScope }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
@@ -101,17 +123,10 @@ struct SettingsView: View {
     @EnvironmentObject var lib: Library
     @State private var papers = Paths.papers
     @State private var bib = Paths.libraryBib
-    @State private var notes = Paths.notesFolder
-    @AppStorage("writeNotes") private var writeNotes = true
+    @State private var writing = Paths.writing
     @AppStorage("straightenPages") private var straightenPages = true
     @State private var claudeKey = ClaudeReader.key ?? ""
     @State private var style = MarkingStyle.load(from: Library.photoInbox)
-
-    private var vaults: [ObsidianVaults.Vault] { ObsidianVaults.list() }
-    /// the vault the notes folder is in, if any
-    private var currentVault: ObsidianVaults.Vault? {
-        vaults.first { notes == $0.path || notes.hasPrefix($0.path + "/") }
-    }
 
     var body: some View {
         ScrollView {
@@ -127,39 +142,16 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var settingsRows: some View {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Obsidian vault").frame(width: 110, alignment: .leading)
-                    Menu(currentVault?.name ?? "None") {
-                        ForEach(vaults) { v in
-                            Button(v.name + "   " + v.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")) {
-                                lib.useVault(v.path)
-                                notes = Paths.notesFolder; bib = Paths.libraryBib
-                            }
-                        }
-                        if vaults.isEmpty { Text("No Obsidian vaults found on this Mac") }
-                    }
-                    .fixedSize()
-                    Spacer()
-                }
-                Text("Choose your vault: paper notes go in its Literature folder, and library.bib in the vault. Or set the folders yourself below.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.vertical, 4)
             row("Papers folder", papers, help: "Searched automatically. New papers go in its Library folder.") { path in
                 set("papersFolder", path); papers = Paths.papers; lib.refresh()
             } reset: { set("papersFolder", nil); papers = Paths.papers; lib.refresh() }
             row("library.bib in", (bib as NSString).deletingLastPathComponent,
-                help: "Your bibliography. Point Overleaf, Pandoc or Obsidian at this file.") { path in
+                help: "Your bibliography. Point Pandoc or Overleaf at this file.") { path in
                 set("libraryBib", path + "/library.bib"); bib = Paths.libraryBib; lib.reloadBib(force: true)
             } reset: { set("libraryBib", nil); bib = Paths.libraryBib; lib.reloadBib(force: true) }
-            Toggle("Write a Markdown note for each paper I annotate", isOn: $writeNotes)
-                .toggleStyle(.checkbox)
-            row("Notes folder", notes, help: "Plain Markdown files (@key.md): any notes app can open them. Obsidian users: a folder inside your vault.") { path in
-                set("notesFolder", path); notes = Paths.notesFolder; lib.syncOwnNotesSoon()
-            } reset: { set("notesFolder", nil); notes = Paths.notesFolder; lib.syncOwnNotesSoon() }
-                .disabled(!writeNotes)
+            row("Writing folder", writing, help: "Your notes and drafts (Writing, ⌘2): plain Markdown files. Next to your Papers folder unless you choose another.") { path in
+                set("writingFolder", path); writing = Paths.writing; Writing.shared.folderChanged()
+            } reset: { set("writingFolder", nil); writing = Paths.writing; Writing.shared.folderChanged() }
             Divider()
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -321,6 +313,66 @@ struct ContentView: View {
     var activeTerms: [String] { findMode ? findTerms : lib.terms }
 
     var body: some View {
+        Group {
+            if lib.page == .writing { WritingView() } else { reading }
+        }
+        .toolbar {
+            // Reading | Writing: the two sides of the app, in this one window
+            ToolbarItem(placement: .principal) {
+                Picker("", selection: $lib.page) {
+                    Text("Reading").tag(AppPage.reading)
+                    Text("Writing").tag(AppPage.writing)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .help("Reading: your papers (⌘1). Writing: your notes and drafts (⌘2).")
+            }
+        }
+        .onChange(of: selection) { _ in showSelected() }
+        .onChange(of: lib.terms) { _ in
+            if !findMode, let p = viewer.path { viewer.show(path: p, terms: lib.terms, page: 0) }
+        }
+        .onChange(of: lib.findRequest) { _ in openFind() }
+        .onChange(of: lib.citeRequest) { _ in cite(.pandoc) }
+        .onChange(of: lib.bookmarkRequest) { _ in toggleBookmark() }
+        .onChange(of: lib.noteRequest) { _ in
+            showMargin = true
+            viewer.highlightAndComment(.interesting)
+        }
+        .onChange(of: viewer.focusNoteID) { id in if id != nil { showMargin = true } }
+        .onChange(of: viewer.spotlightNoteID) { id in if id != nil { showMargin = true } }
+        .onChange(of: lib.linkRequest) { req in
+            guard let req = req else { return }
+            lib.page = .reading
+            entryOnly = nil
+            viewer.show(path: req.path, terms: [], page: req.page)
+        }
+        .onOpenURL { url in lib.handle([url]) }
+        .sheet(item: $lib.addRequest, onDismiss: { lib.nextAdd() }) { req in
+            AddPaperView(file: req.file, web: req.web).environmentObject(lib)
+        }
+        .onChange(of: lib.citeTexRequest) { _ in cite(.latex) }
+        .onChange(of: lib.zoomRequest) { _ in viewer.zoomToFit() }
+        .onChange(of: lib.readmeRequest) { _ in showReadme = true }
+        .sheet(isPresented: $showReadme) { ReadmeCard() }
+        .sheet(item: $editing) { e in EditDetailsView(entry: e) { editing = nil } }
+        .sheet(item: $lib.pageQuestions) { batch in
+            PageNumberSheet(batch: batch) { answers in
+                lib.pageQuestions = nil
+                lib.numberPages(answers)
+            }
+        }
+        .task(id: findText) {
+            guard showFind else { return }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, let p = viewer.path else { return }
+            viewer.show(path: p, terms: activeTerms, page: 0, wholeWords: !findMode)
+        }
+    }
+
+    /// the Reading side: results on the left, the PDF and its notes on the right
+    var reading: some View {
         NavigationSplitView {
             sidebar
                 .navigationSplitViewColumnWidth(min: 280, ideal: 360, max: 560)
@@ -339,47 +391,6 @@ struct ContentView: View {
                     .padding(3)
                     .allowsHitTesting(false)
             }
-        }
-        .onChange(of: selection) { _ in showSelected() }
-        .onChange(of: lib.terms) { _ in
-            if !findMode, let p = viewer.path { viewer.show(path: p, terms: lib.terms, page: 0) }
-        }
-        .onChange(of: lib.findRequest) { _ in openFind() }
-        .onChange(of: lib.citeRequest) { _ in cite(.pandoc) }
-        .onChange(of: lib.bookmarkRequest) { _ in toggleBookmark() }
-        .onChange(of: lib.noteRequest) { _ in
-            showMargin = true
-            viewer.highlightAndComment(.interesting)
-        }
-        .onChange(of: viewer.focusNoteID) { id in if id != nil { showMargin = true } }
-        .onChange(of: viewer.spotlightNoteID) { id in if id != nil { showMargin = true } }
-        .onChange(of: lib.linkRequest) { req in
-            guard let req = req else { return }
-            entryOnly = nil
-            viewer.show(path: req.path, terms: [], page: req.page)
-        }
-        .onOpenURL { url in lib.handle([url]) }
-        .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { lib.offerVaultIfNeeded() } }
-        .sheet(item: $lib.addRequest, onDismiss: { lib.nextAdd() }) { req in
-            AddPaperView(file: req.file, web: req.web).environmentObject(lib)
-        }
-        .onChange(of: lib.citeTexRequest) { _ in cite(.latex) }
-        .onChange(of: lib.zoomRequest) { _ in viewer.zoomToFit() }
-        .onChange(of: lib.openNoteRequest) { _ in openPaperNote() }
-        .onChange(of: lib.readmeRequest) { _ in showReadme = true }
-        .sheet(isPresented: $showReadme) { ReadmeCard() }
-        .sheet(item: $editing) { e in EditDetailsView(entry: e) { editing = nil } }
-        .sheet(item: $lib.pageQuestions) { batch in
-            PageNumberSheet(batch: batch) { answers in
-                lib.pageQuestions = nil
-                lib.numberPages(answers)
-            }
-        }
-        .task(id: findText) {
-            guard showFind else { return }
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled, let p = viewer.path else { return }
-            viewer.show(path: p, terms: activeTerms, page: 0, wholeWords: !findMode)
         }
     }
 
@@ -420,14 +431,6 @@ struct ContentView: View {
             }
             .pickerStyle(.menu)
             Menu {
-                if inBookmarks {
-                    Button(Marginalia.notesInVault ? "Open Bookmarks in Obsidian" : "Open Bookmarks Note") { lib.openBookmarksNote() }
-                }
-                if inMyNotes {
-                    Button("Show Notes Folder in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Paths.notesFolder)])
-                    }
-                }
                 if let f = scopeFolder {
                     if f.isRoot { Button("Rename…") { lib.renameFolder(f.path) } }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: f.path)]) }
@@ -474,13 +477,14 @@ struct ContentView: View {
                         Button("Copy Quote with Citation") {
                             lib.copyQuote(n.quoteText, pageLabel: n.pageLabel, entry: h.entry, path: h.path.isEmpty ? nil : h.path)
                         }
+                        if let t = DraftTarget.shared.title {
+                            Button("Insert Quote in “\(t)”") {
+                                lib.insertQuote(n.quoteText, pageLabel: n.pageLabel, entry: h.entry, path: h.path.isEmpty ? nil : h.path)
+                            }
+                        }
                     }
                     Button("Copy Citation [@key]") { citeHit(ids, .pandoc) }
-                    Button("Copy Obsidian Link [[@key]]") { citeHit(ids, .obsidianLink) }
                     Button("Copy LaTeX Citation \\cite{key}") { citeHit(ids, .latex) }
-                    if let h = hitFor(ids), !(h.path.isEmpty && h.entry == nil) {
-                        Button(Marginalia.notesInVault ? "Open in Obsidian" : "Open Paper Note") { lib.openPaperNote(for: h) }
-                    }
                     Divider()
                     if let h = hitFor(ids), let e = h.entry, e.inLibrary {
                         Button("Edit Details…") { editing = e }
@@ -495,12 +499,7 @@ struct ContentView: View {
                         Button("Remove from Index") { lib.remove(Array(ids).filter { $0 > 0 }) }
                     }
                 } primaryAction: { ids in
-                    // double-click: a paragraph from your Obsidian note opens that note; anything else opens the PDF
-                    if let h = hitFor(ids), h.note?.kind == "o", let p = h.note?.notePath {
-                        Marginalia.openNote(p)
-                    } else {
-                        openFiles(ids)
-                    }
+                    openFiles(ids)
                 }
                 .overlay {
                     if lib.results.isEmpty && !lib.query.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -683,8 +682,7 @@ struct ContentView: View {
                     }
                     Menu {
                         Section("Copy to the clipboard, then paste:") {
-                            Button("[@key]   a citation in Obsidian / Pandoc   ⇧⌘C") { cite(.pandoc) }
-                            Button("[[@key]]   a link to this paper's note in Obsidian") { cite(.obsidianLink) }
+                            Button("[@key]   a citation for Pandoc and your writing   ⇧⌘C") { cite(.pandoc) }
                             Button("\\cite{key}   a citation in LaTeX / Overleaf   ⌥⇧⌘C") { cite(.latex) }
                             Button("key   just the citation key") { cite(.key) }
                         }
@@ -693,10 +691,7 @@ struct ContentView: View {
                     }
                         .menuIndicator(.visible)
                         .disabled(viewer.path == nil && entryOnly == nil)
-                        .help("Copy this paper's citation or Obsidian link, then paste it into your writing")
-                    Button { openPaperNote() } label: { Text(Marginalia.notesInVault ? "Open in Obsidian" : "Open Note") }
-                        .disabled(viewer.path == nil && entryOnly == nil)
-                        .help("Open this paper's note (your highlights and notes, as Markdown), creating it if needed (⌥⌘O)")
+                        .help("Copy this paper's citation, then paste it into your writing")
                     Toggle(isOn: $showMargin) { Text("Notes") }
                         .toggleStyle(.button)
                         .help("Show or hide the notes column (your highlights and notes)")
@@ -718,13 +713,6 @@ struct ContentView: View {
                         .help("More: zoom to fit, open in Preview, show in Finder")
                 }
             }
-    }
-
-    /// Open (and if needed create) the Markdown note for what's on screen.
-    func openPaperNote() {
-        viewer.flushSave()
-        if let p = viewer.path { lib.openPaperNote(pdf: p) }
-        else if let e = entryOnly { lib.openPaperNote(entry: e) }
     }
 
     // MARK: actions
@@ -921,17 +909,17 @@ struct ReadmeCard: View {
         ("Find",
          "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), Recently Edited (papers you’ve worked on), or Bookmarked."),
         ("Bookmark",
-         "Click the bookmark under a paper’s picture, or press ⌘D while reading it, to keep the papers for what you’re writing together. Search in ▸ Bookmarked (⇧⌘B) lists them. They’re kept as links in Bookmarks.md in your Obsidian vault; click again, or delete the line there, to remove one."),
+         "Click the bookmark under a paper’s picture, or press ⌘D while reading it, to keep the papers for what you’re writing together. Search in ▸ Bookmarked (⇧⌘B) lists them. They’re kept in Bookmarks.md in your Papers folder, one [@key] per line; click again to remove one."),
         ("Read",
          "Click a result. Your search words are marked in orange; ⌘G jumps to the next one."),
         ("Highlight",
-         "Select a passage and press H, then type your thought in the box on the right. Tick Essential for the few passages that matter most. Add #tags (e.g. #improvisation) to group ideas across papers; click a tag to see them all, here or in Obsidian."),
+         "Select a passage and press H, then type your thought in the box on the right. Tick Essential for the few passages that matter most. Add #tags (e.g. #improvisation) to group ideas across papers; click a tag to see them all."),
         ("Your notes stay with the PDF",
-         "Highlights and notes are saved inside the PDF itself, and copied automatically into the paper’s note in Obsidian."),
-        ("Think and write in Obsidian",
-         "Click Open in Obsidian to go to the paper’s note and write your own thoughts under “Notes”. For a project, make a note and paste links to its papers (Copy Citation ▸ [[@key]])."),
+         "Highlights and notes are saved inside the PDF itself, so they go wherever the PDF goes."),
+        ("Write",
+         "Click Writing at the top of the window (⌘2) for your notes and drafts: plain Markdown files in your Writing folder. Type @ and a few letters to cite a paper as [@key]; the Insert button on a highlight puts the quote and its citation in your draft."),
         ("Cite",
-         "Copy Citation gives you [@key] for Obsidian and Pandoc, or \\cite{key} for LaTeX and Overleaf."),
+         "Copy Citation gives you [@key] for Pandoc and your writing, or \\cite{key} for LaTeX and Overleaf."),
     ]
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -949,7 +937,7 @@ struct ReadmeCard: View {
                 }
             }
             HStack {
-                Text("The full manual is “PDF Search Manual” in your Obsidian vault.").font(.caption).foregroundStyle(.tertiary)
+                Text("The full manual is “PDF Search Manual.md” in the Obsidian Vault folder on your Research drive.").font(.caption).foregroundStyle(.tertiary)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
@@ -960,7 +948,7 @@ struct ReadmeCard: View {
     }
 }
 
-/// A #tag under a note: click to see every note with that tag (in My Notes). The same tag works in Obsidian.
+/// A #tag under a note: click to see every note with that tag (in My Notes).
 /// Asks for the number printed on each page that couldn't be read, showing the page. Skipped pages keep "?".
 struct PageNumberSheet: View {
     let batch: PageQuestions
@@ -1366,7 +1354,6 @@ struct EntryCard: View {
             .padding(.top, 4)
             HStack(spacing: 8) {
                 Button("Copy [@\(entry.key)]") { cite(.pandoc) }
-                Button("Copy [[@\(entry.key)]]") { cite(.obsidianLink) }
                 Button("Copy \\cite{\(entry.key)}") { cite(.latex) }
             }
             .padding(.top, 8)
@@ -1377,6 +1364,68 @@ struct EntryCard: View {
 }
 
 // MARK: - PDF viewer with highlighted matches
+
+/// Saving marks without freezing the window. Writing a PDF with PDFKit rewrites every page (a whole book takes
+/// many seconds), and the window's PDF can't be written on another thread while you keep marking it. So the marks
+/// (highlights, notes, page-number markers) are copied on the main thread, and a fresh copy of the PDF, opened from
+/// its file, gets them and is written on `Viewer.saveQ`. Links, form fields and anything else are left as in the file.
+enum SavedMarks {
+    struct Snapshot {
+        let pages: [[PDFAnnotation]]    // copies, one list per page
+        let expect: [[String]]          // what each page should hold when read back
+    }
+
+    static func kind(_ a: PDFAnnotation) -> String { (a.type ?? "").replacingOccurrences(of: "/", with: "") }
+    /// the kinds PDF Search makes or changes
+    static func ours(_ a: PDFAnnotation) -> Bool { let k = kind(a); return Marginalia.markupTypes.contains(k) || k == "Square" }
+    /// what's checked after the write: kind, level, number of line boxes, text
+    static func mark(_ a: PDFAnnotation) -> String {
+        "\(kind(a))|\(HighlightLevel.of(a)?.rawValue ?? "")|\(a.quadrilateralPoints?.count ?? 0)|\(a.contents ?? "")"
+    }
+
+    /// On the main thread: copies of the marks on every page.
+    static func snapshot(_ doc: PDFDocument) -> Snapshot {
+        var pages: [[PDFAnnotation]] = [], expect: [[String]] = []
+        for i in 0..<doc.pageCount {
+            let anns = doc.page(at: i)?.annotations.filter(ours) ?? []
+            pages.append(anns.compactMap { a in
+                guard let c = a.copy() as? PDFAnnotation else { return nil }
+                c.popup = nil       // a popup belongs to the window's PDF
+                return c
+            })
+            expect.append(anns.map(mark).sorted())
+        }
+        return Snapshot(pages: pages, expect: expect)
+    }
+
+    /// On `Viewer.saveQ`: puts the marks into a fresh copy of the file, writes it beside the file, reads it back to
+    /// check, then swaps it in. False (and the file untouched) if anything doesn't match.
+    static func write(_ s: Snapshot, onto url: URL) -> Bool {
+        guard let copy = PDFDocument(url: url), !copy.isLocked, copy.pageCount == s.pages.count else { return false }
+        for i in 0..<copy.pageCount {
+            guard let page = copy.page(at: i) else { return false }
+            for a in page.annotations where ours(a) { page.removeAnnotation(a) }
+            for a in s.pages[i] { page.addAnnotation(a) }
+        }
+        let fm = FileManager.default
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).pdfsearch-saving")
+        guard copy.write(to: tmp) else { try? fm.removeItem(at: tmp); return false }
+        guard let back = PDFDocument(url: tmp), back.pageCount == s.pages.count,
+              (0..<back.pageCount).allSatisfy({ i in
+                  (back.page(at: i)?.annotations.filter(ours).map(mark).sorted() ?? []) == s.expect[i]
+              }) else {
+            try? fm.removeItem(at: tmp)
+            return false
+        }
+        do {
+            _ = try fm.replaceItemAt(url, withItemAt: tmp)
+            return true
+        } catch {
+            try? fm.removeItem(at: tmp)
+            return false
+        }
+    }
+}
 
 struct PDFKitView: NSViewRepresentable {
     let view: PDFView
@@ -2434,6 +2483,12 @@ final class Viewer: ObservableObject {
 
     private var unsaved = false
     private var saveWork: DispatchWorkItem?
+    /// pages were added, removed or moved: the next save writes the whole PDF from the window, as before 2.16.3
+    private var needsFullSave = false
+    /// saves run here, one at a time, each on its own copy of the PDF (see `SavedMarks`)
+    static let saveQ = DispatchQueue(label: "pdfsearch.save", qos: .userInitiated)
+    /// saves not finished yet, by path (main thread only)
+    private static var pending: [String: Int] = [:]
     /// highlights / notes in the open PDF, in page order (shown in the margin column)
     @Published private(set) var notes: [MarginNote] = []
     /// the note card to scroll to and put the cursor in
@@ -2754,17 +2809,56 @@ final class Viewer: ObservableObject {
     private func markUnsaved(after delay: Double = 0.8) {
         unsaved = true
         saveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.flushSave() }
+        let work = DispatchWorkItem { [weak self] in self?.save(wait: false) }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Write the open PDF back to disk (via a temp file, then swap it in).
-    func flushSave() {
+    /// Save the open PDF now and wait until it's on disk (before something else uses the file, and at quit).
+    func flushSave() { save(wait: true) }
+
+    /// Saves highlights and notes. The marks are copied (quick) and written into a fresh copy of the PDF on
+    /// `saveQ`, so the window never waits for a big PDF to be written (2.16.3: a 294-page book froze it ~15 s per
+    /// highlight). If that fails, or the copy read back doesn't hold the same marks, the whole PDF is written from
+    /// the window as before.
+    private func save(wait: Bool) {
         saveWork?.cancel()
         saveWork = nil
-        guard unsaved, let doc = pdfView.document, let url = doc.documentURL else { return }
+        guard unsaved, let doc = pdfView.document, let url = doc.documentURL else {
+            if wait { Viewer.saveQ.sync {} }        // a save still running: let it finish
+            return
+        }
         unsaved = false
+        if needsFullSave {
+            needsFullSave = false
+            writeWhole(doc, url)
+            return
+        }
+        let snap = SavedMarks.snapshot(doc)
+        let path = url.path
+        Viewer.pending[path, default: 0] += 1
+        let finish: (Bool) -> Void = { ok in
+            Viewer.pending[path] = max(0, (Viewer.pending[path] ?? 1) - 1)
+            if ok {
+                Library.shared.afterSave(path: path, notes: Marginalia.collect(doc), summary: Marginalia.summary(doc))
+            } else {
+                NSLog("PDF Search: quick save of %@ didn't check out; writing the whole PDF", url.lastPathComponent)
+                self.writeWhole(doc, url)
+            }
+        }
+        if wait {
+            finish(Viewer.saveQ.sync { SavedMarks.write(snap, onto: url) })
+        } else {
+            Viewer.saveQ.async {
+                let ok = SavedMarks.write(snap, onto: url)
+                DispatchQueue.main.async { finish(ok) }
+            }
+        }
+    }
+
+    /// The old way: the whole PDF from the window, on the main thread (via a temp file, then swapped in).
+    private func writeWhole(_ doc: PDFDocument, _ url: URL) {
+        Viewer.saveQ.sync {}                        // earlier saves first
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).pdfsearch-saving")
         var ok = doc.write(to: tmp)
         if ok {
@@ -2808,6 +2902,7 @@ final class Viewer: ObservableObject {
                 doc.removePage(at: index)
                 let ranks = (0..<doc.pageCount).map { i in doc.page(at: i).flatMap(PageLabels.marked).flatMap(BookPages.rank) }
                 doc.insert(page, at: BookPages.insertionIndex(rank: rank, among: ranks))
+                needsFullSave = true
                 BookPhotos.keepSummaryOnFirstPage(doc)
                 pdfView.go(to: page)
             }
@@ -2836,7 +2931,9 @@ final class Viewer: ObservableObject {
 
     func show(path: String, terms: [String], page: Int, wholeWords: Bool = true, note: NoteTarget? = nil) {
         pdfView.undoManager?.removeAllActions(withTarget: self)     // a load makes fresh pages; old undo steps no longer apply
-        flushSave()
+        save(wait: false)
+        // a save of this PDF still being written: read the file once it's done, or the new marks would be missing
+        let saving = (Viewer.pending[path] ?? 0) > 0
         gen += 1
         let g = gen
         let sameDoc = (path == self.path) && pdfView.document != nil
@@ -2845,6 +2942,7 @@ final class Viewer: ObservableObject {
         self.title = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
 
         queue.async {
+            if saving { Viewer.saveQ.sync {} }
             // Load a fresh copy off the main thread and find every match in it,
             // then hand the finished document to the view.
             let doc = FileManager.default.fileExists(atPath: path) ? PDFDocument(url: URL(fileURLWithPath: path)) : nil
@@ -2948,36 +3046,10 @@ final class Viewer: ObservableObject {
 
 // MARK: - Library: the index and everything that talks to it
 
-/// The Obsidian vaults on this Mac, from Obsidian's own list (~/Library/Application Support/obsidian/obsidian.json).
-enum ObsidianVaults {
-    struct Vault: Identifiable, Hashable {
-        let path: String
-        let opened: Double
-        var name: String { (path as NSString).lastPathComponent }
-        var id: String { path }
-    }
-    static func list() -> [Vault] {
-        let file = NSHomeDirectory() + "/Library/Application Support/obsidian/obsidian.json"
-        guard let data = FileManager.default.contents(atPath: file),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let vaults = json["vaults"] as? [String: Any] else { return [] }
-        var out: [Vault] = []
-        for case let v as [String: Any] in vaults.values {
-            guard let p = v["path"] as? String else { continue }
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue else { continue }
-            out.append(Vault(path: p, opened: (v["ts"] as? Double) ?? 0))
-        }
-        return out.sorted { $0.opened > $1.opened }   // most recently opened first
-    }
-}
-
-/// Bookmarked papers, kept as a plain note: one `[[@key]]` link per line in Bookmarks.md, at the top of the Obsidian
-/// vault the paper notes are in (or in the notes folder itself, without a vault). Deleting a line removes the bookmark.
+/// Bookmarked papers, kept as a plain file: one `- [@key] Author (Year) Title` line each, in Bookmarks.md in the
+/// Papers folder. Deleting a line removes the bookmark. Old `[[@key]]` lines are still read.
 enum Bookmarks {
-    static var file: String {
-        (Marginalia.vaultRoot(Paths.notesFolder) ?? Paths.notesFolder) + "/Bookmarks.md"
-    }
+    static var file: String { Paths.papers + "/Bookmarks.md" }
     static let header = "# Bookmarks\n\nPapers bookmarked in PDF Search (the bookmark under each paper's picture, or ⌘D). Delete a line here to remove its bookmark.\n\n"
 
     /// the keys linked in the text, in order, each once
@@ -2989,14 +3061,20 @@ enum Bookmarks {
         return out
     }
 
-    /// the first [[@key]] on a line (an alias or heading after | or # isn't part of the key)
+    private static let keyPattern = try! NSRegularExpression(pattern: "\\[\\[?@([^\\]\\s|#;,]+)")
+    private static let oldLink = try! NSRegularExpression(pattern: "\\[\\[@([^\\]|#]+)(?:[|#][^\\]]*)?\\]\\]")
+
+    /// the first [@key] (or old [[@key]]) on a line
     static func key(of line: String) -> String? {
-        guard let a = line.range(of: "[[@") else { return nil }
-        let rest = line[a.upperBound...]
-        guard let b = rest.range(of: "]]") else { return nil }
-        let inside = rest[..<b.lowerBound]
-        let k = String(inside.prefix { $0 != "|" && $0 != "#" }).trimmingCharacters(in: .whitespaces)
+        let ns = line as NSString
+        guard let m = keyPattern.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let k = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
         return k.isEmpty ? nil : BibIndex.norm(k)
+    }
+
+    /// old [[@key]] / [[@key|alias]] links written as [@key]
+    static func converted(_ text: String) -> String {
+        oldLink.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "[@$1]")
     }
 
     /// The text with a line for `key` added at the end (nil only makes sure the header is there).
@@ -3005,7 +3083,7 @@ enum Bookmarks {
         guard let k = newKey, !keys(in: t).contains(k) else { return t }
         if !t.hasSuffix("\n") { t += "\n" }
         let n = note.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-        return t + "- [[@\(k)]]" + (n.isEmpty ? "" : " " + n) + "\n"
+        return t + "- [@\(k)]" + (n.isEmpty ? "" : " " + n) + "\n"
     }
 
     /// The text without the lines linking to `key`.
@@ -3014,21 +3092,76 @@ enum Bookmarks {
     }
 }
 
-/// Where the library lives. Defaults work with or without Obsidian; change them in Settings (⌘,).
+/// 2.17: PDF Search no longer uses an Obsidian vault. At launch, library.bib and Bookmarks.md are moved out of the
+/// vault into the Papers folder (once): copied, checked byte for byte (bookmarks: the same keys), then the old file
+/// is renamed `….moved-to-Papers` so nothing goes on using it. Returns what was moved.
+enum LeavingObsidian {
+    /// the Obsidian vault a folder is inside (the nearest folder at or above it holding `.obsidian`), if any
+    static func vaultRoot(_ folder: String) -> String? {
+        var dir = folder
+        while dir.count > 1 {
+            if FileManager.default.fileExists(atPath: dir + "/.obsidian") { return dir }
+            dir = (dir as NSString).deletingLastPathComponent
+        }
+        return nil
+    }
+
+    static func run() -> [String] {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        // the drive not plugged in: try again next time
+        guard fm.fileExists(atPath: Paths.papers, isDirectory: &isDir), isDir.boolValue else { return [] }
+        var moved: [String] = []
+        // library.bib
+        let oldBib = Paths.setting("libraryBib") ?? NSHomeDirectory() + "/Obsidian Vault/library.bib"
+        let newBib = Paths.papers + "/library.bib"
+        if oldBib != newBib, vaultRoot((oldBib as NSString).deletingLastPathComponent) != nil,
+           let data = fm.contents(atPath: oldBib) {
+            if !fm.fileExists(atPath: newBib) { try? fm.copyItem(atPath: oldBib, toPath: newBib) }
+            if fm.contents(atPath: newBib) == data {
+                UserDefaults.standard.removeObject(forKey: "libraryBib")
+                try? fm.moveItem(atPath: oldBib, toPath: oldBib + ".moved-to-Papers")
+                moved.append("library.bib")
+            } else {
+                NSLog("PDF Search: %@ is already there and differs from %@; library.bib not moved", newBib, oldBib)
+            }
+        } else if Paths.setting("libraryBib") == oldBib, oldBib != newBib, !fm.fileExists(atPath: oldBib),
+                  fm.fileExists(atPath: oldBib + ".moved-to-Papers"), fm.fileExists(atPath: newBib) {
+            // moved already on the other Mac: just use it
+            UserDefaults.standard.removeObject(forKey: "libraryBib")
+        }
+        // Bookmarks.md
+        let notes = Paths.setting("notesFolder") ?? NSHomeDirectory() + "/Obsidian Vault/Literature"
+        if let vault = vaultRoot(notes) {
+            let oldMarks = vault + "/Bookmarks.md", newMarks = Bookmarks.file
+            if let text = try? String(contentsOfFile: oldMarks, encoding: .utf8) {
+                if !fm.fileExists(atPath: newMarks) {
+                    try? Bookmarks.converted(text).write(toFile: newMarks, atomically: true, encoding: .utf8)
+                }
+                if let now = try? String(contentsOfFile: newMarks, encoding: .utf8),
+                   Set(Bookmarks.keys(in: now)).isSuperset(of: Bookmarks.keys(in: text)) {
+                    try? fm.moveItem(atPath: oldMarks, toPath: oldMarks + ".moved-to-Papers")
+                    moved.append("Bookmarks.md")
+                }
+            }
+        }
+        return moved
+    }
+}
+
+/// Where the library lives; change it in Settings (⌘,).
 enum Paths {
     static func setting(_ key: String) -> String? {
         let v = UserDefaults.standard.string(forKey: key)
         return (v?.isEmpty ?? true) ? nil : v
     }
-    /// ~/Obsidian Vault, if there is one
-    static var vault: String? {
-        let v = NSHomeDirectory() + "/Obsidian Vault"
-        return FileManager.default.fileExists(atPath: v) ? v : nil
-    }
     static var papers: String { setting("papersFolder") ?? NSHomeDirectory() + "/Papers" }
     static var libraryFolder: String { papers + "/Library" }
-    static var libraryBib: String { setting("libraryBib") ?? (vault.map { $0 + "/library.bib" } ?? papers + "/library.bib") }
-    static var notesFolder: String { setting("notesFolder") ?? (vault.map { $0 + "/Literature" } ?? papers + "/Notes") }
+    static var libraryBib: String { setting("libraryBib") ?? papers + "/library.bib" }
+    /// paper notes (@key.md) were for Obsidian; they're no longer written (2.17)
+    static var notesFolder: String { setting("notesFolder") ?? papers + "/Notes" }
+    /// your own notes and drafts (Writing): a Writing folder next to the Papers folder unless set
+    static var writing: String { setting("writingFolder") ?? (papers as NSString).deletingLastPathComponent + "/Writing" }
     /// "Library/x.pdf" for files inside the Papers folder (so library.bib and notes work wherever
     /// that folder lives: home folder, USB stick, another Mac); anything else stays a full path.
     static func relative(_ path: String) -> String {
@@ -3041,11 +3174,14 @@ enum Paths {
         if path.hasPrefix("~") { return (path as NSString).expandingTildeInPath }
         return papers + "/" + path
     }
-    /// write a Markdown note (@key.md) for each annotated paper
-    static var writeNotes: Bool { UserDefaults.standard.object(forKey: "writeNotes") as? Bool ?? true }
+    /// paper notes (@key.md for each annotated paper) are no longer written (2.17); the code stays, switched off
+    static var writeNotes: Bool { false }
 }
 
-enum CiteStyle { case pandoc, obsidianLink, latex, key }
+enum CiteStyle { case pandoc, latex, key }
+
+/// The two sides of the window: your papers, and your own writing.
+enum AppPage: String { case reading, writing }
 
 struct AddRequest: Identifiable {
     let id = UUID()
@@ -3221,11 +3357,14 @@ final class Library: ObservableObject {
     @Published var noteRequest = 0
     /// bumped by View ▸ Zoom to Fit (⌘0) and File ▸ Open Paper Note (⌥⌘O)
     @Published var zoomRequest = 0
-    @Published var openNoteRequest = 0
     /// bumped by Help ▸ PDF Search README
     @Published var readmeRequest = 0
-    /// a pdfsearch://open?file=…&page=… link to show (from an Obsidian note)
+    /// a pdfsearch://open?file=…&page=… link to show
     @Published private(set) var linkRequest: LinkRequest?
+    /// Reading or Writing (the switch at the top of the window); kept for next time
+    @Published var page: AppPage = AppPage(rawValue: UserDefaults.standard.string(forKey: "page") ?? "") ?? .reading {
+        didSet { if page != oldValue { UserDefaults.standard.set(page.rawValue, forKey: "page") } }
+    }
     private var lastLinkTime = Date.distantPast
     /// everything in library.bib and any reference .bib files (e.g. a conference archive's)
     @Published private(set) var bib = BibIndex()
@@ -3270,12 +3409,18 @@ final class Library: ObservableObject {
         writer = w
         reader = DB(path: file)
         errorMessage = err
+        let moved = LeavingObsidian.run()
+        if !moved.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                self.showFlash("Moved \(moved.joined(separator: " and ")) into your Papers folder", seconds: 10)
+            }
+        }
         refresh()
         loadBookmarks()
         // pick up edits to library.bib (or new reference .bib files) whenever the app comes to the front
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.reloadBib()
-            self?.loadBookmarks()      // lines deleted from Bookmarks.md in Obsidian
+            self?.loadBookmarks()      // lines deleted from Bookmarks.md by hand
             self?.checkPhotoInbox()
             self?.syncOwnNotesSoon()   // what you wrote in your paper notes since
         }
@@ -3364,10 +3509,6 @@ final class Library: ObservableObject {
         let text: String
         switch style {
         case .pandoc: text = "[@\(e.key)]"
-        case .obsidianLink:
-            // make sure the note exists, so the link isn't a dead end (and isn't created in the wrong folder)
-            text = "[[@\(e.key)]]"
-            if let p = path { ensurePaperNote(pdf: p) } else { ensurePaperNote(entry: e) }
         case .latex: text = "\\cite{\(e.key)}"
         case .key: text = e.key
         }
@@ -3406,7 +3547,7 @@ final class Library: ObservableObject {
         return (newEntry, true)
     }
 
-    // MARK: margin notes → search index + Obsidian
+    // MARK: margin notes → search index
 
     /// Called after the open PDF was saved with new/changed highlights or notes.
     func afterSave(path: String, notes: [MarginNote], summary: String) {
@@ -3453,7 +3594,7 @@ final class Library: ObservableObject {
         }
     }
 
-    /// PDFs/folders opened with the app, and pdfsearch://open?file=…&page=… links from Obsidian notes.
+    /// PDFs/folders opened with the app, and pdfsearch://open?file=…&page=… links.
     func handle(_ urls: [URL]) {
         var files: [URL] = []
         for u in urls {
@@ -3684,7 +3825,7 @@ final class Library: ObservableObject {
         }
     }
 
-    // MARK: bookmarks (kept in Bookmarks.md, one [[@key]] link per line)
+    // MARK: bookmarks (kept in Bookmarks.md in the Papers folder, one [@key] per line)
 
     /// Reads Bookmarks.md. Called at launch and whenever the app comes to the front.
     func loadBookmarks() {
@@ -3712,7 +3853,7 @@ final class Library: ObservableObject {
     }
 
     /// Bookmark a paper, or take its bookmark off. A reference entry (e.g. a conference archive's) joins library.bib
-    /// first, as it does when cited, and the paper's note is made so the link in Bookmarks.md leads somewhere.
+    /// first, as it does when cited.
     func toggleBookmark(entry: BibEntry?, path: String?) {
         var entry = entry ?? path.flatMap { bib.entry(forPath: $0) }
         if let e = entry, !e.inLibrary, bookmarkKey(entry: e, path: path) == nil {
@@ -3737,21 +3878,9 @@ final class Library: ObservableObject {
             showFlash("Couldn't save the bookmark: \(error.localizedDescription)", seconds: 8)
             return
         }
-        if on {
-            if let p = path { ensurePaperNote(pdf: p) } else if let e = entry { ensurePaperNote(entry: e) }
-        }
         bookmarks = Set(Bookmarks.keys(in: new))
         showFlash(on ? "Bookmarked @\(key)" : "Removed the bookmark from @\(key)")
         if scope == Library.bookmarksScope { runSearchNow() }
-    }
-
-    /// Opens Bookmarks.md (in Obsidian when it's in a vault), making it first if there isn't one.
-    func openBookmarksNote() {
-        let file = Bookmarks.file
-        if !FileManager.default.fileExists(atPath: file) {
-            try? Bookmarks.adding(nil, note: "", to: "").write(toFile: file, atomically: true, encoding: .utf8)
-        }
-        Marginalia.openNote(file)
     }
 
     /// For Search in ▸ Bookmarked (main thread): the PDFs to list, and entries with no PDF (with their place in bib.entries).
@@ -3781,6 +3910,12 @@ final class Library: ObservableObject {
     /// Runs on writeQ. Makes what you write in the paper notes (@key.md, below the automatic section)
     /// searchable. Only files changed since last time are read. Returns true if anything changed.
     private func syncOwnNotes() -> Bool {
+        guard Paths.writeNotes else {
+            // paper notes are off (2.17): forget paragraphs indexed from them before
+            let known = writer.noteFiles()
+            for (_, k) in known { writer.removeNoteFile(id: k.id) }
+            return !known.isEmpty
+        }
         let dir = Paths.notesFolder
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -3825,7 +3960,7 @@ final class Library: ObservableObject {
         return nil
     }
 
-    /// Open the paper's Markdown note (in Obsidian when the notes folder is in a vault), creating it first
+    /// Open the paper's Markdown note, creating it first
     /// if there isn't one yet, so there's somewhere to write before you've highlighted anything.
     func openPaperNote(pdf path: String) {
         if let note = ensurePaperNote(pdf: path) { Marginalia.openNote(note) }
@@ -3878,63 +4013,38 @@ final class Library: ObservableObject {
         else if let e = hit.entry { openPaperNote(entry: e) }
     }
 
-    /// Use an Obsidian vault: paper notes in <vault>/Literature, library.bib in the vault. An existing
-    /// library.bib elsewhere is copied in (the original is left where it was).
-    func useVault(_ vault: String) {
-        let d = UserDefaults.standard, fm = FileManager.default
-        d.set(vault + "/Literature", forKey: "notesFolder")
-        let current = Paths.libraryBib, target = vault + "/library.bib"
-        if current != target {
-            if !fm.fileExists(atPath: current) || fm.fileExists(atPath: target) {
-                d.set(target, forKey: "libraryBib")
-            } else if (try? fm.copyItem(atPath: current, toPath: target)) != nil {
-                d.set(target, forKey: "libraryBib")
-                showFlash("Copied library.bib into your vault")
-            }
-        }
-        d.set(true, forKey: "askedVault")
-        reloadBib(force: true)
-        syncOwnNotesSoon()
-        runSearchNow()
-    }
-
-    /// First launch: if you use Obsidian but your vault isn't ~/Obsidian Vault, offer to use it (once).
-    func offerVaultIfNeeded() {
-        let d = UserDefaults.standard
-        guard !d.bool(forKey: "askedVault"), Paths.setting("notesFolder") == nil, Paths.vault == nil else { return }
-        let vaults = ObsidianVaults.list()
-        guard !vaults.isEmpty else { return }
-        d.set(true, forKey: "askedVault")
-        let alert = NSAlert()
-        alert.messageText = vaults.count == 1 ? "Use your Obsidian vault “\(vaults[0].name)”?" : "Use one of your Obsidian vaults?"
-        alert.informativeText = "PDF Search keeps a Markdown note for every paper you annotate (your highlights, notes and page links). In your vault they go in a Literature folder, and library.bib goes in the vault too.\n\nYou can change this any time in Settings (⌘,)."
-        var picker: NSPopUpButton?
-        if vaults.count > 1 {
-            let p = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26), pullsDown: false)
-            p.addItems(withTitles: vaults.map { $0.name + "  (" + $0.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") + ")" })
-            alert.accessoryView = p
-            picker = p
-        }
-        alert.addButton(withTitle: vaults.count == 1 ? "Use “\(vaults[0].name)”" : "Use This Vault")
-        alert.addButton(withTitle: "Not Now")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        useVault(vaults[picker?.indexOfSelectedItem ?? 0].path)
-    }
-
     /// Every note tagged #tag (a tag chip on a note card).
     func showTag(_ tag: String) {
         scope = Library.myNotesScope
         query = "#" + tag
     }
 
-    /// “quote” [@key, p. 12], ready to paste into a draft.
-    func copyQuote(_ quote: String, pageLabel: String, entry: BibEntry?, path: String?) {
+    /// “quote” [@key, p. 12], and the paper's entry (nil when it has no citation details).
+    func quoteWithCitation(_ quote: String, pageLabel: String, entry: BibEntry?, path: String?) -> (text: String, entry: BibEntry?) {
         var e = entry ?? path.flatMap { bib.entry(forPath: $0) }
         if let x = e, !x.inLibrary { e = ensureInLibrary(x)?.entry ?? x }
         let cite = e.map { pageLabel.isEmpty ? " [@\($0.key)]" : " [@\($0.key), p. \(pageLabel)]" } ?? ""
+        return ("“\(quote)”" + cite, e)
+    }
+
+    /// “quote” [@key, p. 12], ready to paste into a draft.
+    func copyQuote(_ quote: String, pageLabel: String, entry: BibEntry?, path: String?) {
+        let q = quoteWithCitation(quote, pageLabel: pageLabel, entry: entry, path: path)
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("“\(quote)”" + cite, forType: .string)
-        showFlash(e == nil ? "Copied the quote (this paper has no citation details yet)" : "Copied the quote with [@\(e!.key)]")
+        NSPasteboard.general.setString(q.text, forType: .string)
+        showFlash(q.entry == nil ? "Copied the quote (this paper has no citation details yet)" : "Copied the quote with [@\(q.entry!.key)]")
+    }
+
+    /// “quote” [@key, p. 12] put into the note open in Writing, at its cursor.
+    func insertQuote(_ quote: String, pageLabel: String, entry: BibEntry? = nil, path: String?) {
+        let oneLine = quote.components(separatedBy: .newlines).filter { !$0.isEmpty }.joined(separator: " ")
+        let q = quoteWithCitation(oneLine, pageLabel: pageLabel, entry: entry, path: path)
+        guard let title = DraftTarget.shared.title, Writing.shared.insert(q.text) else {
+            showFlash("Open a note in Writing first (⌘2)")
+            return
+        }
+        showFlash(q.entry == nil ? "Added the quote to “\(title)” (this paper has no citation details yet)"
+                                 : "Added the quote with [@\(q.entry!.key)] to “\(title)”")
     }
 
     func remove(_ ids: [Int]) {
@@ -5044,7 +5154,6 @@ enum SelfTest {
         let now = Date().timeIntervalSince1970
         print("SELFTEST recent labels: \(Library.when(now - 60)) | \(Library.when(now - 86_400)) | \(Library.when(now - 3 * 86_400)) | \(Library.when(now - 40 * 86_400)) | \(Library.when(now - 400 * 86_400))")
         print("SELFTEST tags: \(Marginalia.tags(in: "key idea #improvisation and #Ecology/sound, #improvisation again; not C# or page#3 or #1 or &#39;")) (expect [improvisation, Ecology/sound]) | has: \(Marginalia.hasTag("see #Ecology/sound here", "ecology")) \(Marginalia.hasTag("#improvisational", "improvisation")) (expect true false)")
-        print("SELFTEST obsidian vaults: \(ObsidianVaults.list().map { $0.name + " " + $0.path })")
         print("SELFTEST phrase search: \(Library.parse("Accessible instrument des").fts) | \(Library.parse("accessible, design").fts) | \(Library.parse("#improvisation listening body").fts) | terms \(Library.parse("accessible instrument design").terms)")
         let orgBib = "@misc{nsf2022advancing,\n  author = {{National Science Foundation}},\n  title = {AISL},\n  year = {2022}\n}\n@book{x,\n  author = {Ito, Mizuko and boyd, danah and {Make Noise}},\n  year = {2010}\n}\n"
         print("SELFTEST organisations: \(BibParser.parse(orgBib, inLibrary: true).map { $0.shortCite }) (expect [National Science Foundation (2022), Ito et al. (2010)])")
@@ -5237,9 +5346,65 @@ enum SelfTest {
             tv.string = "mail a@b"
             tv.setSelectedRange(NSRange(location: 8, length: 0))
             let mail = tv.atWord == nil
-            let blue = NoteTextView.blueRanges("x #tag and [[@smith2020a]] and #two").count
-            print("SELFTEST note box: \(word) \(mail) \(blue) (expect @ghaz true 3)")
-            print("SELFTEST links: \(Marginalia.linkKeys(in: "see [[@a2020b]] and [[@c2021d]], again [[@a2020b]]")) (expect [a2020b, c2021d])")
+            let blue = NoteTextView.blueRanges("x #tag and [[@smith2020a]] and #two [@lee2021c]").count
+            print("SELFTEST note box: \(word) \(mail) \(blue) (expect @ghaz true 5)")
+            print("SELFTEST links: \(Marginalia.linkKeys(in: "see [@e2022f, p. 3] and [[@a2020b]] and [[@c2021d]], again [@a2020b]")) (expect [e2022f, a2020b, c2021d])")
+        }
+        do {
+            // quick save: marks go into a fresh copy of the file; links and the page count stay
+            let data = NSMutableData()
+            var box = CGRect(x: 0, y: 0, width: 300, height: 400)
+            if let consumer = CGDataConsumer(data: data as CFMutableData), let c = CGContext(consumer: consumer, mediaBox: &box, nil) {
+                for _ in 0..<2 { c.beginPDFPage(nil); c.endPDFPage() }
+                c.closePDF()
+            }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("pdfsearch-quicksave-\(UUID().uuidString).pdf")
+            var report = "no PDF"
+            if let made = PDFDocument(data: data as Data), let p0 = made.page(at: 0) {
+                let link = PDFAnnotation(bounds: CGRect(x: 10, y: 10, width: 50, height: 20), forType: .link, withProperties: nil)
+                link.url = URL(string: "https://example.org")
+                p0.addAnnotation(link)
+                _ = made.write(to: url)
+            }
+            if let doc = PDFDocument(url: url), let p0 = doc.page(at: 0), let p1 = doc.page(at: 1) {
+                func highlight(_ y: CGFloat, _ text: String) -> PDFAnnotation {
+                    let a = PDFAnnotation(bounds: CGRect(x: 20, y: y, width: 200, height: 12), forType: .highlight, withProperties: nil)
+                    a.color = HighlightLevel.essential.nsColor
+                    a.contents = text
+                    a.quadrilateralPoints = [NSPoint(x: 0, y: 12), NSPoint(x: 200, y: 12), NSPoint(x: 0, y: 0), NSPoint(x: 200, y: 0)].map { NSValue(point: $0) }
+                    return a
+                }
+                p0.addAnnotation(highlight(300, "first"))
+                p1.addAnnotation(highlight(200, BookMarks.joinContents(note: "my note", quote: "the words")))
+                PageLabels.set("12", on: p1, photo: false)
+                let ok = SavedMarks.write(SavedMarks.snapshot(doc), onto: url)
+                if let back = PDFDocument(url: url), let b0 = back.page(at: 0), let b1 = back.page(at: 1) {
+                    let k0 = b0.annotations.map(SavedMarks.kind).sorted(), k1 = b1.annotations.map(SavedMarks.kind).sorted()
+                    let level = b1.annotations.first { SavedMarks.kind($0) == "Highlight" }.flatMap { HighlightLevel.of($0) }?.rawValue ?? "-"
+                    let note = b1.annotations.first { SavedMarks.kind($0) == "Highlight" }.map { BookMarks.splitContents($0.contents ?? "").note } ?? "-"
+                    report = "\(ok) \(back.pageCount) \(k0) \(k1) \(level) \(note) \(PageLabels.label(of: b1, index: 1))"
+                }
+            }
+            try? FileManager.default.removeItem(at: url)
+            print("SELFTEST quick save: \(report) (expect true 2 [Highlight, Link] [Highlight, Square] essential my note 12)")
+        }
+        do {
+            let text = "## Method\nAs [see @smith2020a, p. 97; @jones2019b] said, [[Agential Cut]] and [[@lee2021c]]."
+            let m = WritingMarkup.markup(text)
+            let links = m.links.map { l -> String in
+                switch l.target { case .paper(let k, let p): return p.isEmpty ? k : "\(k) p\(p)" }
+            }
+            let tv = WritingTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 40))
+            tv.citeMode = true
+            tv.string = "see [@smi"
+            tv.setSelectedRange(NSRange(location: 9, length: 0))
+            let cite = tv.atWord.map { (tv.string as NSString).substring(with: $0) } ?? "-"
+            let note = NoteNSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 40)).citeMode ? "[@k]" : "[[@k]]"
+            let em = WritingMarkup.emphasis("a *b c* and **d** e_f_g _h_").map { "\($0.marker)" }.joined()
+            let on = WritingMarkup.toggle("say word now", selection: NSRange(location: 4, length: 5), marker: "*")
+            let off = WritingMarkup.toggle("say *word* now", selection: NSRange(location: 5, length: 4), marker: "*")
+            print("SELFTEST writing format: \(em) \(on.with) \(off.range.location),\(off.range.length) \(off.with) (expect 121 *word* 4,6 word)")
+            print("SELFTEST writing: \(m.headings.count) \(links) \(WritingMarkup.wordCount(text)) \(cite) \(note) \(WritingMarkup.citation("k", in: "a @sm", at: 2)) \(WritingMarkup.fileName("On: Barad/Cut")) (expect 1 [smith2020a p97, jones2019b, lee2021c] 12 @smi [@k] [@k] On- Barad-Cut)")
         }
         do {
             let p = Library.parse("stores at the mall")
@@ -5260,9 +5425,9 @@ enum SelfTest {
             t = Bookmarks.adding("smith2020a", note: "again", to: t)
             let mixed = t + "- [[@lee2021c|Lee]] by hand\n"
             let gone = Bookmarks.removing("smith2020a", from: mixed)
-            print("SELFTEST bookmarks: \(Bookmarks.keys(in: mixed)) \(Bookmarks.keys(in: gone)) \(gone.hasPrefix("# Bookmarks")) (expect [\"smith2020a\", \"jones2019b\", \"lee2021c\"] [\"jones2019b\", \"lee2021c\"] true)")
+            let conv = Bookmarks.converted("- [[@lee2021c|Lee]] by hand, [[@x2020y#p]]")
+            print("SELFTEST bookmarks: \(Bookmarks.keys(in: mixed)) \(Bookmarks.keys(in: gone)) \(gone.hasPrefix("# Bookmarks")) \(t.contains("- [@smith2020a] Smith")) \(conv) (expect [\"smith2020a\", \"jones2019b\", \"lee2021c\"] [\"jones2019b\", \"lee2021c\"] true true - [@lee2021c] by hand, [@x2020y])")
         }
-        print("SELFTEST obsidian link: \(Marginalia.obsidianLink(note: "/Volumes/R/My Vault/Literature/@smith2020a.md", vault: "/Volumes/R/My Vault") ?? "-") (expect vault=My%20Vault&file=Literature%2F%40smith2020a)")
         // the marker on an ordinary PDF (how page numbers get fixed on existing papers)
         if let doc2 = PDFDocument(data: BookPhotos.pageData(p41) ?? Data()), let only = doc2.page(at: 0) {
             PageLabels.set("177", on: only, photo: false)
@@ -5317,7 +5482,7 @@ enum SelfTest {
     }
 }
 
-// MARK: - Marginalia: highlights + notes in the PDF, mirrored into Obsidian
+// MARK: - Marginalia: highlights + notes in the PDF
 
 struct MarginNote: Identifiable {
     let annotation: PDFAnnotation
@@ -5336,7 +5501,7 @@ enum Marginalia {
     static func isMarkup(_ a: PDFAnnotation) -> Bool {
         markupTypes.contains((a.type ?? "").replacingOccurrences(of: "/", with: ""))
     }
-    /// folder for paper notes (Obsidian vault/Literature, or ~/Papers/Notes without Obsidian)
+    /// folder for paper notes (no longer written, 2.17)
     static var folder: String { Paths.notesFolder }
     static let summaryHeading = "Summary"
     static func isSummary(_ a: PDFAnnotation) -> Bool {
@@ -5368,14 +5533,13 @@ enum Marginalia {
         return out
     }
 
-    private static let linkPattern = try! NSRegularExpression(pattern: "\\[\\[@([^\\]\\s|#]+)")
-    /// the keys of the [[@key]] links in a note, in order, without repeats
+    /// the papers cited in a note ([@key], @key, or the old [[@key]]), in order, without repeats
     static func linkKeys(in text: String) -> [String] {
-        let ns = text as NSString
         var seen = Set<String>()
-        return linkPattern.matches(in: text, range: NSRange(location: 0, length: ns.length))
-            .map { ns.substring(with: $0.range(at: 1)) }
-            .filter { seen.insert($0).inserted }
+        return WritingMarkup.markup(text).links.compactMap { l -> String? in
+            if case .paper(let k, _) = l.target, seen.insert(k).inserted { return k }
+            return nil
+        }
     }
 
     /// where the #tags are in a text (shown in blue in the note boxes)
@@ -5534,37 +5698,9 @@ enum Marginalia {
         return folder + "/" + noteFileName(key: entry?.key ?? stem)
     }
 
-    /// the Obsidian vault this folder is inside (the nearest folder above it holding `.obsidian`), if any
-    static func vaultRoot(_ folder: String) -> String? {
-        var dir = folder
-        while dir.count > 1 {
-            if FileManager.default.fileExists(atPath: dir + "/.obsidian") { return dir }
-            dir = (dir as NSString).deletingLastPathComponent
-        }
-        return nil
-    }
-    static func inVault(_ folder: String) -> Bool { vaultRoot(folder) != nil }
-
-    /// Opens a note by vault name and path inside it. `open?path=` starts Obsidian but doesn't reliably go to the note.
-    static func obsidianLink(note path: String, vault root: String) -> String? {
-        guard path.hasPrefix(root + "/") else { return nil }
-        let inside = (String(path.dropFirst(root.count + 1)) as NSString).deletingPathExtension
-        guard let v = (root as NSString).lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-              let f = inside.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
-        return "obsidian://open?vault=\(v)&file=\(f)"
-    }
-    /// are paper notes kept in an Obsidian vault? (labels say "Open in Obsidian" then)
-    static var notesInVault: Bool { inVault(folder) }
-
-    /// Open a paper note: in Obsidian when it's inside an Obsidian vault, otherwise in the default Markdown app.
+    /// Open a Markdown file in the default app for it.
     static func openNote(_ path: String) {
-        if let root = vaultRoot((path as NSString).deletingLastPathComponent),
-           let link = obsidianLink(note: path, vault: root), let url = URL(string: link),
-           NSWorkspace.shared.urlForApplication(toOpen: url) != nil {
-            NSWorkspace.shared.open(url)
-        } else {
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
-        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
     /// Create or update <notes folder>/@key.md. Only the marginalia block is rewritten.
@@ -5737,7 +5873,7 @@ struct LinksPanel: View {
 
     private var thisKey: String? { viewer.path.flatMap { Library.shared.bib.entry(forPath: $0)?.key } }
 
-    /// [[@key]] links in this paper's notes (read from the PDF as it is now)
+    /// papers cited ([@key]) in this paper's notes (read from the PDF as it is now)
     private var outgoing: [Out] {
         var out: [Out] = []
         for (k, key) in Marginalia.linkKeys(in: viewer.summary).enumerated() {
@@ -5839,12 +5975,13 @@ struct LinksPanel: View {
 }
 
 extension Library {
-    /// Notes in the search index that link to a paper with [[@key]] (highlights' notes and "About this paper").
+    /// Notes in the search index that cite a paper with [@key] (or the old [[@key]]) (highlights' notes and "About this paper").
     func notesLinking(to key: String, done: @escaping ([NoteRow]) -> Void) {
-        let link = "[[@\(key)]]"
         let query = "\"" + key.replacingOccurrences(of: "\"", with: "") + "\""
         readQ.async {
-            let rows = self.reader.searchNotes(query).filter { !$0.filePath.isEmpty && $0.comment.contains(link) }
+            let rows = self.reader.searchNotes(query).filter {
+                !$0.filePath.isEmpty && Marginalia.linkKeys(in: $0.comment).contains(key)
+            }
             DispatchQueue.main.async { done(rows) }
         }
     }
@@ -6016,6 +6153,7 @@ struct NoteCard: View {
     @State private var editingQuote = false
     @State private var quoteText = ""
     @State private var focused = false
+    @ObservedObject private var draft = DraftTarget.shared
 
     /// a highlight on a photographed page: its text was read from the picture, so it can be corrected
     private var fromPhoto: Bool { note.annotation.page.map(PageLabels.isPhotoPage) ?? false }
@@ -6043,6 +6181,15 @@ struct NoteCard: View {
                     .buttonStyle(.link)
                     .help("Go to this passage")
                 Spacer()
+                if let t = draft.title, !note.quote.isEmpty {
+                    Button {
+                        Library.shared.insertQuote(note.quote, pageLabel: note.pageLabel, path: viewer.path)
+                    } label: {
+                        Label("Insert", systemImage: "text.insert")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Put this quote, with its citation, into “\(t)” at the cursor")
+                }
                 if fromPhoto && !note.quote.isEmpty {
                     Button {
                         quoteText = note.quote
@@ -6127,14 +6274,933 @@ struct NoteCard: View {
 }
 
 
-// MARK: - The note box: #tags and [[@key]] links in blue, @ lists papers to link to
+// MARK: - Writing: your notes and drafts, plain Markdown files (the Writing side, ⌘2)
+
+/// The rules of Writing that need no Apple frameworks (also compiled and tested on Linux).
+enum WritingMarkup {
+    /// What a citation leads to: a paper (by cite key), at the page cited, if any.
+    enum Target: Equatable {
+        case paper(key: String, page: String)
+
+        /// kept as a text attribute in the editor
+        var encoded: String {
+            switch self {
+            case .paper(let k, let p): return "p\u{1F}" + k + "\u{1F}" + p
+            }
+        }
+        init?(encoded s: String) {
+            let parts = s.components(separatedBy: "\u{1F}")
+            if parts.count == 3 && parts[0] == "p" { self = .paper(key: parts[1], page: parts[2]) }
+            else { return nil }
+        }
+    }
+    struct Link: Equatable {
+        let range: NSRange
+        let target: Target
+    }
+    struct Heading: Equatable {
+        let range: NSRange      // the whole line
+        let level: Int
+        let marker: Int         // length of "## "
+    }
+    struct Emphasis: Equatable {
+        let range: NSRange      // markers included
+        let marker: Int         // 1 = *italic* or _italic_, 2 = **bold** or __bold__
+    }
+    struct Markup {
+        var headings: [Heading] = []
+        var brackets: [NSRange] = []    // [see @key, p. 4] as a whole
+        var links: [Link] = []
+        var emphasis: [Emphasis] = []
+    }
+
+    // **bold** / __bold__ and *italic* / _italic_ (Pandoc): no space just inside the markers; _ not inside a word
+    private static let boldStar = try! NSRegularExpression(pattern: "(?<!\\*)\\*\\*(?![\\s*])(.+?)(?<![\\s*])\\*\\*(?!\\*)")
+    private static let boldLine = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_])__(?![\\s_])(.+?)(?<![\\s_])__(?![\\p{L}\\p{N}_])")
+    private static let italicStar = try! NSRegularExpression(pattern: "(?<!\\*)\\*(?![\\s*])(.+?)(?<![\\s*])\\*(?!\\*)")
+    private static let italicLine = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_])_(?![\\s_])(.+?)(?<![\\s_])_(?![\\p{L}\\p{N}_])")
+
+    /// *italic* and **bold** spans in a piece of text.
+    static func emphasis(_ text: String) -> [Emphasis] {
+        let full = NSRange(location: 0, length: (text as NSString).length)
+        var out: [Emphasis] = []
+        for re in [boldStar, boldLine] { out += re.matches(in: text, range: full).map { Emphasis(range: $0.range, marker: 2) } }
+        for re in [italicStar, italicLine] { out += re.matches(in: text, range: full).map { Emphasis(range: $0.range, marker: 1) } }
+        return out.sorted { $0.range.location < $1.range.location }
+    }
+
+    /// ⌘I / ⌘B: wrap the selection in * or ** (or take them off again if it's already wrapped).
+    /// With nothing selected, puts in the pair with the cursor between. Returns what to replace, with what, and the new selection.
+    static func toggle(_ text: String, selection: NSRange, marker: String) -> (range: NSRange, with: String, select: NSRange) {
+        let ns = text as NSString
+        let n = (marker as NSString).length
+        var r = selection
+        func space(_ i: Int) -> Bool { let c = ns.character(at: i); return c == 32 || c == 9 || c == 10 || c == 13 }
+        while r.length > 0 && space(NSMaxRange(r) - 1) { r.length -= 1 }
+        while r.length > 0 && space(r.location) { r.location += 1; r.length -= 1 }
+        func starsBefore(_ i: Int) -> Int { var k = 0; while i - k > 0 && ns.character(at: i - k - 1) == 42 { k += 1 }; return k }
+        func starsAfter(_ i: Int) -> Int { var k = 0; while i + k < ns.length && ns.character(at: i + k) == 42 { k += 1 }; return k }
+        let inner = ns.substring(with: r)
+        // the markers are just outside the selection
+        let b = starsBefore(r.location), a = starsAfter(NSMaxRange(r))
+        let outside = n == 1 ? (b % 2 == 1 && a % 2 == 1) : (b >= 2 && a >= 2)
+        if outside {
+            return (NSRange(location: r.location - n, length: r.length + 2 * n), inner, NSRange(location: r.location - n, length: r.length))
+        }
+        // the markers are the ends of the selection
+        if r.length > 2 * n && inner.hasPrefix(marker) && inner.hasSuffix(marker) {
+            let lead = inner.prefix { $0 == "*" }.count, trail = String(inner.reversed()).prefix { $0 == "*" }.count
+            if n == 1 ? (lead % 2 == 1 && trail % 2 == 1) : (lead >= 2 && trail >= 2) {
+                let core = (inner as NSString).substring(with: NSRange(location: n, length: r.length - 2 * n))
+                return (r, core, NSRange(location: r.location, length: r.length - 2 * n))
+            }
+        }
+        if r.length == 0 {
+            return (r, marker + marker, NSRange(location: r.location + n, length: 0))
+        }
+        return (r, marker + inner + marker, NSRange(location: r.location + n, length: r.length))
+    }
+
+    // Pandoc citation keys: a letter, digit or _ first; inside also :.#$%&-+?<>~/ ; no punctuation at the end
+    private static let citeKey = try! NSRegularExpression(
+        pattern: "(?<![\\p{L}\\p{N}_@.])@([\\p{L}\\p{N}_](?:[\\p{L}\\p{N}_:.#$%&+?<>~/-]*[\\p{L}\\p{N}_])?)")
+    private static let citeBracket = try! NSRegularExpression(pattern: "(?<!\\[)\\[[^\\[\\]\\n]*@[^\\[\\]\\n]*\\](?!\\])")
+    private static let wikiLink = try! NSRegularExpression(pattern: "\\[\\[([^\\[\\]\\n]+)\\]\\]")
+    private static let heading = try! NSRegularExpression(pattern: "^(#{1,6})[ \\t]+\\S.*$", options: [.anchorsMatchLines])
+    private static let locator = try! NSRegularExpression(
+        pattern: "^\\s*,?\\s*(?:pp?\\.|pages?|pg\\.?)\\s*([\\p{L}\\p{N}]+)", options: [.caseInsensitive])
+
+    /// Headings, citations ([@key], @key, and the old [[@key]]) and emphasis in a piece of text (ranges are within it).
+    static func markup(_ text: String) -> Markup {
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var m = Markup()
+        for h in heading.matches(in: text, range: full) {
+            let hashes = h.range(at: 1).length
+            var marker = hashes
+            while h.range.location + marker < NSMaxRange(h.range) {
+                let c = ns.character(at: h.range.location + marker)
+                if c == 32 || c == 9 { marker += 1 } else { break }
+            }
+            m.headings.append(Heading(range: h.range, level: hashes, marker: marker))
+        }
+        var wikiRanges: [NSRange] = []
+        for w in wikiLink.matches(in: text, range: full) {
+            wikiRanges.append(w.range)
+            let inner = ns.substring(with: w.range(at: 1))
+            var name = inner
+            if let bar = name.firstIndex(of: "|") { name = String(name[..<bar]) }
+            // only [[@key]] (a paper, from before 2.17); [[other things]] are plain text
+            if inner.hasPrefix("@") {
+                if let hash = name.firstIndex(of: "#") { name = String(name[..<hash]) }
+                let key = String(name.dropFirst()).trimmingCharacters(in: .whitespaces)
+                if !key.isEmpty { m.links.append(Link(range: w.range, target: .paper(key: key, page: ""))) }
+            }
+        }
+        func inWiki(_ r: NSRange) -> Bool { wikiRanges.contains { NSIntersectionRange($0, r).length > 0 } }
+        let brackets = citeBracket.matches(in: text, range: full).map { $0.range }.filter { !inWiki($0) }
+        m.brackets = brackets
+        for k in citeKey.matches(in: text, range: full) where !inWiki(k.range) {
+            let key = ns.substring(with: k.range(at: 1))
+            var range = k.range
+            var page = ""
+            if let b = brackets.first(where: { NSLocationInRange(k.range.location, $0) }) {
+                // this key's part of the brackets: up to the next ; or the closing ]
+                var end = NSMaxRange(k.range)
+                while end < NSMaxRange(b) - 1 {
+                    let c = ns.character(at: end)
+                    if c == 59 { break }    // ;
+                    end += 1
+                }
+                let rest = ns.substring(with: NSRange(location: NSMaxRange(k.range), length: end - NSMaxRange(k.range)))
+                if let l = locator.firstMatch(in: rest, range: NSRange(location: 0, length: (rest as NSString).length)) {
+                    page = (rest as NSString).substring(with: l.range(at: 1))
+                }
+                range = NSRange(location: k.range.location, length: end - k.range.location)
+            }
+            m.links.append(Link(range: range, target: .paper(key: key, page: page)))
+        }
+        m.links.sort { $0.range.location < $1.range.location }
+        m.emphasis = emphasis(text)
+        return m
+    }
+
+    /// Words, as a word processor counts them (anything with a letter or digit in it).
+    static func wordCount(_ text: String) -> Int {
+        var n = 0
+        var inWord = false, hasAlnum = false
+        for u in text.unicodeScalars {
+            if u.properties.isWhitespace {
+                if inWord && hasAlnum { n += 1 }
+                inWord = false; hasAlnum = false
+            } else {
+                inWord = true
+                if u.properties.isAlphabetic || u.properties.numericType != nil { hasAlnum = true }
+            }
+        }
+        if inWord && hasAlnum { n += 1 }
+        return n
+    }
+
+    /// A note's title as a file name (without .md): no slashes or colons, no leading dot.
+    static func fileName(_ title: String) -> String {
+        var s = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        for c in ["/", ":", "\\"] { s = s.replacingOccurrences(of: c, with: "-") }
+        s = s.replacingOccurrences(of: "\n", with: " ")
+        while s.hasPrefix(".") { s.removeFirst() }
+        if s.count > 120 { s = String(s.prefix(120)).trimmingCharacters(in: .whitespaces) }
+        return s.isEmpty ? "Untitled" : s
+    }
+
+    /// Is position i inside [ … ] on its line (a citation being written)?
+    static func insideBrackets(_ text: String, at i: Int) -> Bool {
+        let ns = text as NSString
+        var j = min(i, ns.length)
+        while j > 0 {
+            let c = ns.character(at: j - 1)
+            if c == 10 || c == 13 || c == 93 { return false }
+            if c == 91 { return true }
+            j -= 1
+        }
+        return false
+    }
+
+    /// The text to put in for a cited paper chosen from the @ list, at the @ starting at i.
+    static func citation(_ key: String, in text: String, at i: Int) -> String {
+        let ns = text as NSString
+        if i >= 2 && ns.character(at: i - 1) == 91 && ns.character(at: i - 2) == 91 { return "@\(key)]]" }
+        return insideBrackets(text, at: i) ? "@\(key)" : "[@\(key)]"
+    }
+
+    /// A quote dropped in at the cursor: a space before it unless the cursor is after a space or at a line start.
+    static func spaced(_ s: String, after previous: UInt16?) -> String {
+        guard let p = previous else { return s }
+        return (p == 32 || p == 9 || p == 10 || p == 13) ? s : " " + s
+    }
+}
+
+/// Which note is open in Writing, for "Insert in Draft" (kept apart so note cards don't redraw as you type).
+final class DraftTarget: ObservableObject {
+    static let shared = DraftTarget()
+    @Published var title: String?
+}
+
+/// A Markdown file in the Writing folder.
+struct WNote: Identifiable, Equatable {
+    let path: String
+    let title: String
+    let folder: String          // "" = the Writing folder itself, else the subfolder inside it
+    var modified: Date
+    var snippet = ""
+    var id: String { path }
+}
+
+/// The Writing side's model: the notes in the Writing folder, the open one, saving and searching.
+final class Writing: ObservableObject {
+    static let shared = Writing()
+
+    @Published private(set) var notes: [WNote] = []
+    @Published private(set) var current: String?
+    @Published var query = "" { didSet { if query != oldValue { runSearch() } } }
+    @Published private(set) var found: [WNote]?
+    @Published private(set) var words = 0
+    @Published private(set) var status = ""
+
+    /// the editor, while the window is open
+    weak var editor: WritingTextView?
+    /// the note the editor is showing
+    var editorPath: String?
+    /// the open note's text as typed
+    private(set) var text = ""
+    private var savedText = ""
+    private var savedDate: Date?
+    private var saveWork: DispatchWorkItem?
+    var lastSelection = NSRange(location: 0, length: 0)
+    private var selections: [String: NSRange] = [:]
+    private var cache: [String: (date: Date, folded: String, text: String)] = [:]
+
+    var folder: String { Paths.writing }
+    var shown: [WNote] { found ?? notes }
+    var currentTitle: String? { current.map(Writing.title(of:)) }
+    static func title(of path: String) -> String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension }
+
+    private init() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in self?.flush() }
+        nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.flush() }
+        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            if self?.editor?.window != nil { self?.reload() }
+        }
+    }
+
+    private func date(of path: String) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    }
+    private func read(_ path: String) -> String? {
+        if let s = try? String(contentsOfFile: path, encoding: .utf8) { return s }
+        var enc = String.Encoding.utf8
+        return try? String(contentsOfFile: path, usedEncoding: &enc)
+    }
+
+    // MARK: the list
+
+    /// Reads the list of notes (every .md in the Writing folder and its subfolders), newest first.
+    func reload() {
+        let fm = FileManager.default
+        let root = folder
+        var list: [WNote] = []
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
+        if let en = fm.enumerator(at: URL(fileURLWithPath: root, isDirectory: true), includingPropertiesForKeys: keys,
+                                  options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+            let base = URL(fileURLWithPath: root, isDirectory: true).path
+            for case let url as URL in en where url.pathExtension.lowercased() == "md" {
+                let v = try? url.resourceValues(forKeys: Set(keys))
+                guard v?.isRegularFile == true, url.path.hasPrefix(base + "/") else { continue }
+                let inside = String(url.path.dropFirst(base.count + 1))
+                let path = root + "/" + inside
+                let rel = (inside as NSString).deletingLastPathComponent
+                list.append(WNote(path: path, title: Writing.title(of: path), folder: rel, modified: v?.contentModificationDate ?? .distantPast))
+            }
+        }
+        list.sort { $0.modified > $1.modified }
+        if list != notes { notes = list }
+        if let c = current {
+            if !fm.fileExists(atPath: c) { close() }
+            else if text == savedText, let d = date(of: c), d != savedDate, let t = read(c) {
+                // changed outside PDF Search, with nothing unsaved here: show the new text
+                text = t; savedText = t; savedDate = d
+                words = WritingMarkup.wordCount(t)
+                editorPath = nil
+                objectWillChange.send()
+            }
+        }
+        if found != nil { runSearch() }
+    }
+
+    /// The note open last time, when the window opens again.
+    func reopenLast() {
+        guard current == nil, let p = UserDefaults.standard.string(forKey: "writingOpen"),
+              p.hasPrefix(folder + "/"), FileManager.default.fileExists(atPath: p) else { return }
+        open(p)
+    }
+
+    /// The Writing folder was changed in Settings.
+    func folderChanged() {
+        flush()
+        close()
+        query = ""
+        reload()
+    }
+
+    // MARK: opening and saving
+
+    func open(_ path: String) {
+        guard path != current else { return }
+        flush()
+        if let c = current { selections[c] = lastSelection }
+        guard let t = read(path) else {
+            NSSound.beep()
+            status = "Couldn't open \(Writing.title(of: path))"
+            return
+        }
+        text = t; savedText = t; savedDate = date(of: path)
+        current = path
+        lastSelection = selections[path] ?? NSRange(location: 0, length: 0)
+        words = WritingMarkup.wordCount(t)
+        status = ""
+        DraftTarget.shared.title = currentTitle
+        UserDefaults.standard.set(path, forKey: "writingOpen")
+    }
+
+    private func close() {
+        saveWork?.cancel()
+        current = nil
+        editorPath = nil
+        text = ""; savedText = ""; savedDate = nil
+        words = 0
+        status = ""
+        DraftTarget.shared.title = nil
+        UserDefaults.standard.removeObject(forKey: "writingOpen")
+    }
+
+    /// The editor's text changed: saved a second after typing stops.
+    func edited(_ t: String) {
+        text = t
+        words = WritingMarkup.wordCount(t)
+        if !status.isEmpty { status = "" }
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flush() }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    /// Writes the open note to its file now, if it has changed.
+    func flush() {
+        saveWork?.cancel()
+        saveWork = nil
+        guard let p = current, text != savedText else { return }
+        do {
+            try text.write(toFile: p, atomically: true, encoding: .utf8)
+            savedText = text
+            savedDate = date(of: p)
+            status = "Saved"
+            cache[p] = nil
+            if found == nil, let i = notes.firstIndex(where: { $0.path == p }) {
+                var n = notes.remove(at: i)
+                n.modified = savedDate ?? Date()
+                notes.insert(n, at: 0)
+            }
+        } catch {
+            NSSound.beep()
+            status = "Not saved: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: new, rename, trash
+
+    func newNote() {
+        let here = current.map { ($0 as NSString).deletingLastPathComponent } ?? folder
+        guard let title = ask("New note", info: "Its title is also its file name, in \(here.replacingOccurrences(of: NSHomeDirectory(), with: "~")).",
+                              value: "", button: "Create") else { return }
+        create(title, in: here)
+    }
+
+    @discardableResult
+    func create(_ title: String, in dir: String) -> String? {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        } catch {
+            tell("Couldn't make the folder \(dir)", error.localizedDescription)
+            return nil
+        }
+        let base = WritingMarkup.fileName(title)
+        var path = dir + "/" + base + ".md"
+        var n = 2
+        while fm.fileExists(atPath: path) { path = dir + "/\(base) \(n).md"; n += 1 }
+        guard fm.createFile(atPath: path, contents: Data()) else {
+            tell("Couldn't make \((path as NSString).lastPathComponent)", "Is the folder \(dir) writable?")
+            return nil
+        }
+        query = ""
+        reload()
+        open(path)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if let tv = self.editor { tv.window?.makeFirstResponder(tv) }
+        }
+        return path
+    }
+
+    func rename(_ path: String) {
+        let old = Writing.title(of: path)
+        guard let t = ask("Rename “\(old)”", info: "Links to it in other notes stay as they are.", value: old, button: "Rename"),
+              WritingMarkup.fileName(t) != old else { return }
+        if path == current { flush() }
+        let dir = (path as NSString).deletingLastPathComponent
+        let new = dir + "/" + WritingMarkup.fileName(t) + ".md"
+        let fm = FileManager.default
+        do {
+            if new.lowercased() == path.lowercased() {
+                // only the capitals change: go through another name (the disk ignores case)
+                let temp = dir + "/.renaming-\(UUID().uuidString).md"
+                try fm.moveItem(atPath: path, toPath: temp)
+                try fm.moveItem(atPath: temp, toPath: new)
+            } else {
+                guard !fm.fileExists(atPath: new) else {
+                    tell("There's already a note called “\(Writing.title(of: new))”", "Choose another name.")
+                    return
+                }
+                try fm.moveItem(atPath: path, toPath: new)
+            }
+        } catch {
+            tell("Couldn't rename “\(old)”", error.localizedDescription)
+            return
+        }
+        if let s = selections.removeValue(forKey: path) { selections[new] = s }
+        if current == path {
+            current = new
+            editorPath = new
+            savedDate = date(of: new)
+            DraftTarget.shared.title = currentTitle
+            UserDefaults.standard.set(new, forKey: "writingOpen")
+        }
+        reload()
+    }
+
+    func trash(_ path: String) {
+        if path == current { flush() }
+        do {
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+        } catch {
+            tell("Couldn't move “\(Writing.title(of: path))” to the Trash", error.localizedDescription)
+            return
+        }
+        if path == current { close() }
+        reload()
+    }
+
+    private func ask(_ message: String, info: String, value: String, button: String) -> String? {
+        let a = NSAlert()
+        a.messageText = message
+        a.informativeText = info
+        a.addButton(withTitle: button)
+        a.addButton(withTitle: "Cancel")
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        f.stringValue = value
+        a.accessoryView = f
+        a.window.initialFirstResponder = f
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        let t = f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    private func tell(_ message: String, _ info: String) {
+        let a = NSAlert()
+        a.messageText = message
+        a.informativeText = info
+        a.runModal()
+    }
+
+    // MARK: links
+
+    /// [@key] or [[@key]]: opens the paper in the reading window, at the page cited if there is one.
+    func openPaper(_ key: String, page: String) {
+        let b = Library.shared.bib
+        guard let e = b.libraryByStem[key] ?? b.entries.first(where: { $0.key == key }) else {
+            NSSound.beep()
+            status = "@\(key) isn't in library.bib"
+            return
+        }
+        guard let f = e.file, FileManager.default.fileExists(atPath: f) else {
+            NSSound.beep()
+            status = "No PDF for @\(key)"
+            return
+        }
+        let go: (Int) -> Void = { n in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { Library.shared.openLinked(path: f, page: n) }
+        }
+        guard !page.isEmpty else { go(0); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var n = 0
+            if let doc = PDFDocument(url: URL(fileURLWithPath: f)) {
+                for i in 0..<doc.pageCount {
+                    if let p = doc.page(at: i), PageLabels.label(of: p, index: i) == page { n = i + 1; break }
+                }
+            }
+            DispatchQueue.main.async { go(n) }
+        }
+    }
+
+    // MARK: search
+
+    private func cached(_ n: WNote) -> (folded: String, text: String) {
+        if let c = cache[n.path], c.date == n.modified { return (c.folded, c.text) }
+        let t = (n.path == current ? text : read(n.path)) ?? ""
+        let f = " " + BibIndex.fold(t)
+        cache[n.path] = (n.modified, f, t)
+        return (f, t)
+    }
+
+    /// Notes holding every typed word (at the start of a word), in the title or the text; title matches first.
+    private func runSearch() {
+        let words = BibIndex.fold(query).split(separator: " ").map(String.init)
+        guard !words.isEmpty else { found = nil; return }
+        var inTitle: [WNote] = [], inText: [WNote] = []
+        for n in notes {
+            let title = " " + BibIndex.fold(n.title)
+            let c = cached(n)
+            guard words.allSatisfy({ title.contains(" " + $0) || c.folded.contains(" " + $0) }) else { continue }
+            var m = n
+            m.snippet = Writing.snippet(c.text, words: words)
+            if words.allSatisfy({ title.contains(" " + $0) }) { inTitle.append(m) } else { inText.append(m) }
+        }
+        found = inTitle + inText
+    }
+
+    /// The first line holding a searched word, shortened.
+    static func snippet(_ text: String, words: [String]) -> String {
+        for line in text.split(whereSeparator: \.isNewline) {
+            let f = " " + BibIndex.fold(String(line))
+            guard words.contains(where: { f.contains(" " + $0) }) else { continue }
+            var s = line.trimmingCharacters(in: .whitespaces)
+            while s.hasPrefix("#") || s.hasPrefix(">") || s.hasPrefix("-") { s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces) }
+            return s.count > 140 ? String(s.prefix(140)) + "…" : s
+        }
+        return ""
+    }
+
+    // MARK: from the reading window
+
+    /// the Writing side is showing (so ⌘F, Undo and Redo go to the editor)
+    var editorShown: Bool { Library.shared.page == .writing && editor?.window != nil }
+
+    /// Puts text (a quote with its citation) into the open note at the cursor. False if no note is open.
+    @discardableResult
+    func insert(_ s: String) -> Bool {
+        guard let p = current else { return false }
+        if let tv = editor, tv.window != nil, editorPath == p {
+            tv.insertAtCursor(s)
+            return true
+        }
+        // the window is closed: into the file, where the cursor was
+        let ns = text as NSString
+        let at = min(NSMaxRange(lastSelection), ns.length)
+        let piece = WritingMarkup.spaced(s, after: at > 0 ? ns.character(at: at - 1) : nil)
+        text = ns.replacingCharacters(in: NSRange(location: at, length: 0), with: piece)
+        lastSelection = NSRange(location: at + (piece as NSString).length, length: 0)
+        words = WritingMarkup.wordCount(text)
+        flush()
+        return true
+    }
+
+    /// ⌘F in Writing: the editor's own find bar.
+    func showFind() {
+        guard let tv = editor else { return }
+        tv.window?.makeFirstResponder(tv)
+        let item = NSMenuItem()
+        item.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
+        tv.performFindPanelAction(item)
+    }
+}
+
+/// How notes look in the editor: Markdown as typed, headings larger, citations in blue
+/// (a citation whose key isn't in library.bib in orange).
+enum WritingStyle {
+    static let size: CGFloat = 15
+    static var body: NSFont { .systemFont(ofSize: size) }
+    static let paragraph: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineHeightMultiple = 1.3
+        p.paragraphSpacing = 4
+        return p
+    }()
+    static var base: [NSAttributedString.Key: Any] {
+        [.font: body, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph]
+    }
+    /// where a ⌘-click goes: a `WritingMarkup.Target`, encoded
+    static let link = NSAttributedString.Key("PDFSearchWritingLink")
+
+    static func headingFont(_ level: Int) -> NSFont {
+        let sizes: [CGFloat] = [24, 20, 17]
+        return .systemFont(ofSize: level <= sizes.count ? sizes[level - 1] : size, weight: .semibold)
+    }
+
+    static func apply(to s: NSTextStorage, in range: NSRange) {
+        let ns = s.string as NSString
+        let r = NSIntersectionRange(range, NSRange(location: 0, length: ns.length))
+        guard r.length > 0 else { return }
+        let text = ns.substring(with: r)
+        s.setAttributes(base, range: r)
+        func at(_ x: NSRange) -> NSRange { NSRange(location: x.location + r.location, length: x.length) }
+        let m = WritingMarkup.markup(text)
+        for h in m.headings {
+            s.addAttribute(.font, value: headingFont(h.level), range: at(h.range))
+            s.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor,
+                           range: at(NSRange(location: h.range.location, length: h.marker)))
+        }
+        for e in m.emphasis {
+            let r = at(e.range)
+            let trait: NSFontTraitMask = e.marker == 2 ? .boldFontMask : .italicFontMask
+            s.enumerateAttribute(.font, in: r, options: []) { value, sub, _ in
+                if let f = value as? NSFont { s.addAttribute(.font, value: NSFontManager.shared.convert(f, toHaveTrait: trait), range: sub) }
+            }
+            s.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: NSRange(location: r.location, length: e.marker))
+            s.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: NSRange(location: NSMaxRange(r) - e.marker, length: e.marker))
+        }
+        for t in Marginalia.tagRanges(in: text) { s.addAttribute(.foregroundColor, value: NSColor.systemBlue, range: at(t)) }
+        for b in m.brackets { s.addAttribute(.foregroundColor, value: NSColor.systemBlue, range: at(b)) }
+        let keys = Library.shared.bib.libraryKeys
+        for l in m.links {
+            s.addAttribute(link, value: l.target.encoded, range: at(l.range))
+            var color = NSColor.systemBlue
+            if case .paper(let k, _) = l.target, !keys.contains(k) { color = .systemOrange }
+            s.addAttribute(.foregroundColor, value: color, range: at(l.range))
+        }
+    }
+}
+
+/// The Writing side's text view: a readable column, ⌘-click a citation to open the paper, @ lists papers.
+final class WritingTextView: NoteNSTextView {
+    var onLink: ((WritingMarkup.Target) -> Void)?
+    static let column: CGFloat = 680
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        let side = max(28, floor((newSize.width - WritingTextView.column) / 2))
+        if abs(textContainerInset.width - side) > 0.5 { textContainerInset = NSSize(width: side, height: 28) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command), let t = link(at: event) {
+            onLink?(t)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    private func link(at event: NSEvent) -> WritingMarkup.Target? {
+        guard let storage = textStorage, storage.length > 0 else { return nil }
+        let i = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+        for j in [i, i - 1] where j >= 0 && j < storage.length {
+            if let v = storage.attribute(WritingStyle.link, at: j, effectiveRange: nil) as? String,
+               let t = WritingMarkup.Target(encoded: v) { return t }
+        }
+        return nil
+    }
+
+    /// ⌘I (marker "*") and ⌘B ("**"): wrap the selection, or unwrap it; can be undone.
+    func toggleMarkup(_ marker: String) {
+        let t = WritingMarkup.toggle(string, selection: selectedRange(), marker: marker)
+        if shouldChangeText(in: t.range, replacementString: t.with) {
+            replaceCharacters(in: t.range, with: t.with)
+            didChangeText()
+            setSelectedRange(t.select)
+        }
+    }
+
+    /// Puts text in just after the cursor (or the selection), as typing would, so it can be undone.
+    func insertAtCursor(_ s: String) {
+        let sel = selectedRange()
+        let at = min(NSMaxRange(sel), (string as NSString).length)
+        let piece = WritingMarkup.spaced(s, after: at > 0 ? (string as NSString).character(at: at - 1) : nil)
+        let r = NSRange(location: at, length: 0)
+        if shouldChangeText(in: r, replacementString: piece) {
+            replaceCharacters(in: r, with: piece)
+            didChangeText()
+            let end = NSRange(location: at + (piece as NSString).length, length: 0)
+            setSelectedRange(end)
+            scrollRangeToVisible(end)
+        }
+    }
+}
+
+struct WritingEditor: NSViewRepresentable {
+    let path: String
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let big = CGFloat.greatestFiniteMagnitude
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = true
+        scroll.backgroundColor = .textBackgroundColor
+        let tv = WritingTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        tv.minSize = .zero
+        tv.maxSize = NSSize(width: big, height: big)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.containerSize = NSSize(width: 600, height: big)
+        tv.textContainer?.widthTracksTextView = true
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = true
+        tv.drawsBackground = true
+        tv.backgroundColor = .textBackgroundColor
+        tv.isContinuousSpellCheckingEnabled = true
+        tv.usesFindBar = true
+        tv.isIncrementalSearchingEnabled = true
+        tv.font = WritingStyle.body
+        tv.textColor = .textColor
+        tv.typingAttributes = WritingStyle.base
+        tv.layoutManager?.allowsNonContiguousLayout = true
+        tv.citeMode = true
+        tv.papers = { Library.shared.linkablePapers($0) }
+        tv.onLink = { t in
+            switch t {
+            case .paper(let key, let page): Writing.shared.openPaper(key, page: page)
+            }
+        }
+        tv.delegate = context.coordinator
+        tv.textStorage?.delegate = context.coordinator
+        scroll.documentView = tv
+        context.coordinator.tv = tv
+        Writing.shared.editor = tv
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let c = context.coordinator
+        guard let tv = c.tv else { return }
+        Writing.shared.editor = tv
+        if c.shownPath != path || Writing.shared.editorPath != path { c.show(path) }
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        Writing.shared.flush()
+        Writing.shared.editorPath = nil
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate {
+        weak var tv: WritingTextView?
+        var shownPath: String?
+
+        /// Shows a note that was just opened (its text comes from the model).
+        func show(_ path: String) {
+            guard let tv = tv else { return }
+            let w = Writing.shared
+            tv.closeList()
+            tv.string = w.text
+            if let s = tv.textStorage { WritingStyle.apply(to: s, in: NSRange(location: 0, length: s.length)) }
+            tv.typingAttributes = WritingStyle.base
+            tv.undoManager?.removeAllActions()
+            shownPath = path
+            w.editorPath = path
+            let len = (tv.string as NSString).length
+            let sel = NSRange(location: min(w.lastSelection.location, len), length: 0)
+            tv.setSelectedRange(sel)
+            tv.scrollRangeToVisible(sel)
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = tv else { return }
+            Writing.shared.edited(tv.string)
+            tv.updateList()
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let tv = tv else { return }
+            Writing.shared.lastSelection = tv.selectedRange()
+            if tv.listShown { tv.updateList() }
+        }
+
+        /// Restyles the paragraphs just typed in.
+        func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
+                         range editedRange: NSRange, changeInLength delta: Int) {
+            guard editedMask.contains(.editedCharacters), !(tv?.hasMarkedText() ?? false) else { return }
+            let para = (textStorage.string as NSString).paragraphRange(for: editedRange)
+            WritingStyle.apply(to: textStorage, in: para)
+        }
+    }
+}
+
+/// The Writing side of the window (⌘2): your notes and drafts, plain Markdown files in the Writing folder.
+struct WritingView: View {
+    @ObservedObject private var w = Writing.shared
+
+    private var folderShown: String { w.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+
+    var body: some View {
+        NavigationSplitView {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 200, ideal: 260, max: 420)
+        } detail: {
+            detail
+        }
+        .searchable(text: $w.query, placement: .sidebar, prompt: Text("Search your writing"))
+        .navigationTitle(w.currentTitle ?? "Writing")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { w.newNote() } label: { Label("New Note", systemImage: "square.and.pencil") }
+                    .help("New note (⌘N)")
+            }
+        }
+        .onAppear {
+            w.reload()
+            w.reopenLast()
+        }
+        .onDisappear { w.flush() }
+    }
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            List(w.shown, selection: Binding(get: { w.current }, set: { p in if let p = p { w.open(p) } })) { n in
+                WritingRow(note: n, searching: w.found != nil)
+            }
+            .contextMenu(forSelectionType: String.self) { ids in
+                if let p = ids.first {
+                    Button("Rename…") { w.rename(p) }
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
+                    Divider()
+                    Button("Move to Trash") { w.trash(p) }
+                }
+            }
+            .overlay {
+                if w.notes.isEmpty {
+                    Text("No notes yet.\nPress ⌘N to start one.")
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                } else if w.found?.isEmpty == true {
+                    Text("Nothing found").foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            Button {
+                NSWorkspace.shared.open(URL(fileURLWithPath: w.folder, isDirectory: true))
+            } label: {
+                Text(folderShown).lineLimit(1).truncationMode(.middle)
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+            .help("Your notes are plain Markdown files in this folder. Click to show it in Finder.")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        if let p = w.current {
+            VStack(spacing: 0) {
+                WritingEditor(path: p)
+                Divider()
+                HStack {
+                    Text(w.words == 1 ? "1 word" : "\(w.words) words")
+                    Spacer()
+                    Text(w.status.isEmpty ? "⌘-click a citation to open the paper" : w.status)
+                        .lineLimit(1)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+            }
+        } else {
+            VStack(spacing: 10) {
+                Text("Nothing open").font(.title3)
+                Text("Pick a note on the left, or start a new one.\nNotes are plain Markdown files in \(folderShown).")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                Button("New Note") { w.newNote() }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+struct WritingRow: View {
+    let note: WNote
+    let searching: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(note.title).lineLimit(1)
+            Text(searching && !note.snippet.isEmpty ? note.snippet : sub)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(searching ? 2 : 1)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var sub: String {
+        (note.folder.isEmpty ? "" : note.folder + " · ") + Library.when(note.modified.timeIntervalSince1970)
+    }
+}
+
+// MARK: - The note box: #tags and [@key] citations in blue, @ lists papers to cite
 
 /// The text view inside a note box. Typing @ followed by a letter or two lists the papers in library.bib that match
-/// (by key, author, title or year) just under the @; ↑ ↓ choose, Return or Tab (or a click) put in a `[[@key]]` link,
+/// (by key, author, title or year) just under the @; ↑ ↓ choose, Return or Tab (or a click) put in a `[@key]` citation,
 /// Escape closes the list. The list is a popover, so it always stays on screen.
-final class NoteNSTextView: NSTextView, NSTableViewDataSource, NSTableViewDelegate {
+class NoteNSTextView: NSTextView, NSTableViewDataSource, NSTableViewDelegate {
     /// papers for what's typed after @: the key, and "Author (Year) Title"
     var papers: ((String) -> [(key: String, label: String)])?
+    /// a chosen paper goes in as a Pandoc citation [@key], and @ also works after [ ; or -
+    var citeMode = true
     var onFocus: ((Bool) -> Void)?
     private var shown: [(key: String, label: String)] = []
     private var popover: NSPopover?
@@ -6164,7 +7230,8 @@ final class NoteNSTextView: NSTextView, NSTableViewDataSource, NSTableViewDelega
                 if i - 1 > 0 {
                     let before = ns.character(at: i - 2)
                     guard let u = Unicode.Scalar(before),
-                          CharacterSet.whitespacesAndNewlines.contains(u) || "(\"'“‘".unicodeScalars.contains(u) else { return nil }
+                          CharacterSet.whitespacesAndNewlines.contains(u) || "(\"'“‘".unicodeScalars.contains(u)
+                            || (citeMode && "[;-".unicodeScalars.contains(u)) else { return nil }
                 }
                 return NSRange(location: i - 1, length: sel.location - (i - 1))
             }
@@ -6178,9 +7245,10 @@ final class NoteNSTextView: NSTextView, NSTableViewDataSource, NSTableViewDelega
 
     /// Shows, updates or hides the list of papers for the @word being typed.
     func updateList() {
-        guard let w = atWord, w.length > 1, let papers = papers, let win = window else { closeList(); return }
-        let q = (string as NSString).substring(with: NSRange(location: w.location + 1, length: w.length - 1))
-        let found = papers(q)
+        guard let win = window else { closeList(); return }
+        let ns = string as NSString
+        guard let w = atWord, w.length > 1, let papers = papers else { closeList(); return }
+        let found = papers(ns.substring(with: NSRange(location: w.location + 1, length: w.length - 1)))
         guard !found.isEmpty else { closeList(); return }
         shown = found
         let t = table ?? makeList()
@@ -6254,11 +7322,13 @@ final class NoteNSTextView: NSTextView, NSTableViewDataSource, NSTableViewDelega
         t.scrollRowToVisible(r)
     }
 
-    /// Puts in a link to the chosen paper in place of the @word.
+    /// Puts in a citation of the chosen paper in place of the @word.
     private func pick(_ row: Int) {
-        guard row >= 0, row < shown.count, let w = atWord else { closeList(); return }
-        let link = "[[@\(shown[row].key)]]"
+        guard row >= 0, row < shown.count else { closeList(); return }
+        let choice = shown[row].key
         closeList()
+        guard let w = atWord else { return }
+        let link = citeMode ? WritingMarkup.citation(choice, in: string, at: w.location) : "[[@\(choice)]]"
         if shouldChangeText(in: w, replacementString: link) {
             replaceCharacters(in: w, with: link)
             didChangeText()
@@ -6285,12 +7355,11 @@ struct NoteTextView: NSViewRepresentable {
     @Binding var focused: Bool
     var font: NSFont = .systemFont(ofSize: NSFont.systemFontSize)
 
-    private static let linkPattern = try! NSRegularExpression(pattern: "\\[\\[@[^\\]\\s]+\\]\\]")
 
-    /// Where the #tags and [[@key]] links are in a text (shown in blue).
+    /// Where the #tags and citations are in a text (shown in blue).
     static func blueRanges(_ text: String) -> [NSRange] {
-        let full = NSRange(location: 0, length: (text as NSString).length)
-        return Marginalia.tagRanges(in: text) + linkPattern.matches(in: text, range: full).map { $0.range }
+        let m = WritingMarkup.markup(text)
+        return Marginalia.tagRanges(in: text) + m.brackets + m.links.map { $0.range }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
