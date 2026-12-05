@@ -51,6 +51,7 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 - **⌘N** starts a note. Your notes are plain Markdown files in a `Writing` folder next to your Papers folder, listed newest first, with a search box. They save as you type.
 - Type **@** and a few letters to cite a paper: `[@key]`. Add a page by hand: `[@key, p. 12]`. **⌘-click** a citation to open the paper at that page.
 - While reading, the **Insert** button on a highlight's card puts `“the passage” [@key, p. 2]` into your draft, where the cursor was.
+- The **References** column (right) lists the papers the draft cites, most cited first; click one to open it.
 - **⌘B** bold, **⌘I** italic. The file keeps plain Markdown (`**bold**`, `*italic*`), ready for Pandoc.
 
 ---
@@ -110,6 +111,6 @@ Click **README** at the bottom of the results list (or **Help ▸ PDF Search REA
 
 **What's new in your library?** **Search in ▸ Recently Added** (⇧⌘D) lists it, newest first.
 
-**Papers for what you're writing:** click the bookmark under a paper's picture, or press ⌘D while reading it. **Search in ▸ Bookmarked** (⇧⌘B) lists them. They're kept in `Bookmarks.md` in your Papers folder, one `[@key]` per line; click again, or delete the line there, to remove a bookmark.
+**Papers for what you're writing:** every paper your draft cites with `[@key]` is in the **References** column beside it in Writing, most cited first. In Reading, **Search in ▸ Cited in “your draft”** (⇧⌘B) lists them.
 
 More detail: the [README](README.md) and [Developer Notes](dist/Developer%20Notes.md).

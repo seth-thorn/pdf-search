@@ -50,13 +50,13 @@ A small, native Mac app for reading, citing and writing about research PDFs: ful
 - **Write here.** Click **Writing** at the top of the window (⌘2; **Reading** is ⌘1) for your notes and drafts: plain Markdown files in a `Writing` folder next to your Papers folder. Type **@** to cite a paper as `[@key]`; ⌘-click a citation to open the paper at the page cited. The **Insert** button on a highlight's card puts `“the passage” [@key, p. 12]` into your draft at the cursor. ⌘B and ⌘I for bold and italic (saved as Markdown `**…**` and `*…*`). Saves as you type, with a word count and a search box over your notes.
 - **Search your own notes.** **Search in ▸ My Notes** (⇧⌘F) searches only what you've written: highlighted passages, your notes on them, and paper summaries. Each note is a result; click one to jump to it in the PDF, or right-click → *Copy Quote with Citation* for `“…” [@key, p. 12]`. Ordinary searches also show any of your notes that match.
 - **Pick up where you left off.** **Search in ▸ Recently Edited** (⇧⌘E) lists the papers you've highlighted or written notes in, newest first. **Recently Added** (⇧⌘D) lists what's new in your library.
-- **Bookmark the papers you're writing with.** Click the bookmark under a paper's picture (or press ⌘D while reading it). **Search in ▸ Bookmarked** (⇧⌘B) lists them, and typing searches just those. Bookmarks are kept in `Bookmarks.md` in your Papers folder, one `[@key]` per line; click again, or delete the line there, to remove one.
+- **Your draft's references.** In Writing, the **References** column beside the draft lists every paper it cites with `[@key]`, most cited first, with how often; click one to open it. A key that isn't in `library.bib` shows in orange. Back in Reading, **Search in ▸ Cited in “your draft”** (⇧⌘B) lists those papers, and typing searches just them. Papers you mean to use can go under a `## To Use` heading at the end of the draft.
 - **Simple toolbar.** **Reading | Writing** in the middle; **Copy Citation**, **Notes** and **•••** while reading, plus ‹ › while searching. A **README** link under the results (or Help ▸ PDF Search README, ⌘?) explains the workflow on one page. Drag the dividers to resize the results and notes columns.
 - **Big PDFs stay quick.** Highlights are saved in the background, so a 300-page book doesn't stop the window while it's written.
 
 **Portable.** File paths in `library.bib` are relative to the Papers folder, so the whole library can move to another Mac or an external drive.
 
-**Plain files, no other app needed.** Your papers, `library.bib`, `Bookmarks.md` and your writing are ordinary PDF, BibTeX and Markdown files. (Before 2.17, PDF Search wrote a note per paper into an Obsidian vault; it no longer does, and on first start it moves `library.bib` and `Bookmarks.md` out of a vault into the Papers folder.)
+**Plain files, no other app needed.** Your papers, `library.bib` and your writing are ordinary PDF, BibTeX and Markdown files. (Before 2.17, PDF Search wrote a note per paper into an Obsidian vault; it no longer does, and on first start it moves `library.bib` out of a vault into the Papers folder.)
 
 It's one Swift file (SwiftUI + PDFKit + SQLite full-text search). The only other code is Mozilla's Readability.js (in `Readability/`, Apache 2.0), used unchanged for web pages. Requires macOS 13 or later.
 
@@ -82,7 +82,6 @@ Because you build it yourself, macOS doesn't show the "unverified developer" war
 ~/Papers/
 ├── Library/        ← your own papers, ideally named by citation key (cascone2000aesthetics.pdf)
 ├── library.bib     ← your bibliography
-├── Bookmarks.md    ← your bookmarks, one [@key] per line
 └── …               ← any other folders of PDFs (conference proceedings, course readings…)
 ~/Writing/          ← your notes and drafts (Markdown), next to the Papers folder
 ```

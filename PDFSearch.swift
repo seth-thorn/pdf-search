@@ -98,10 +98,8 @@ struct PDFSearchApp: App {
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 Button("Show Recently Added") { lib.scope = Library.addedScope }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
-                Button("Show Bookmarked") { lib.scope = Library.bookmarksScope }
+                Button("Search Papers Cited in Your Draft") { lib.page = .reading; lib.scope = Library.citedScope }
                     .keyboardShortcut("b", modifiers: [.command, .shift])
-                Button("Bookmark This Paper (or Remove Bookmark)") { lib.bookmarkRequest += 1 }
-                    .keyboardShortcut("d")
                 Button("Highlight Selection (or press H)") { lib.noteRequest += 1 }
                     .keyboardShortcut("h", modifiers: [.command, .control])
                 Divider()
@@ -335,7 +333,6 @@ struct ContentView: View {
         }
         .onChange(of: lib.findRequest) { _ in openFind() }
         .onChange(of: lib.citeRequest) { _ in cite(.pandoc) }
-        .onChange(of: lib.bookmarkRequest) { _ in toggleBookmark() }
         .onChange(of: lib.noteRequest) { _ in
             showMargin = true
             viewer.highlightAndComment(.interesting)
@@ -349,6 +346,7 @@ struct ContentView: View {
             viewer.show(path: req.path, terms: [], page: req.page)
         }
         .onOpenURL { url in lib.handle([url]) }
+        .onAppear { Writing.shared.reopenLast() }
         .sheet(item: $lib.addRequest, onDismiss: { lib.nextAdd() }) { req in
             AddPaperView(file: req.file, web: req.web).environmentObject(lib)
         }
@@ -399,7 +397,7 @@ struct ContentView: View {
         if inMyNotes { return "Search your notes" }
         if inRecent { return "Search recently edited papers" }
         if inAdded { return "Search recently added papers" }
-        if inBookmarks { return "Search bookmarked papers" }
+        if inCited { return "Search the papers your draft cites" }
         if let s = lib.scope, let f = lib.folders.first(where: { $0.path == s }) { return "Search \(f.name)" }
         return "Search everything"
     }
@@ -407,7 +405,7 @@ struct ContentView: View {
     var inMyNotes: Bool { lib.scope == Library.myNotesScope }
     var inRecent: Bool { lib.scope == Library.recentScope }
     var inAdded: Bool { lib.scope == Library.addedScope }
-    var inBookmarks: Bool { lib.scope == Library.bookmarksScope }
+    var inCited: Bool { lib.scope == Library.citedScope }
 
     /// the entry behind the first selected result
     func entryFor(_ ids: Set<Int>) -> BibEntry? {
@@ -422,7 +420,8 @@ struct ContentView: View {
                 Label("My Notes", systemImage: "highlighter").tag(Optional(Library.myNotesScope))
                 Label("Recently Edited", systemImage: "clock").tag(Optional(Library.recentScope))
                 Label("Recently Added", systemImage: "plus.circle").tag(Optional(Library.addedScope))
-                Label("Bookmarked (\(lib.bookmarks.count))", systemImage: "bookmark").tag(Optional(Library.bookmarksScope))
+                Label(lib.citedTitle.map { "Cited in “\($0)” (\(lib.cited.count))" } ?? "Cited in your draft (open one in Writing)",
+                      systemImage: "quote.bubble").tag(Optional(Library.citedScope))
                 Divider()
                 ForEach(lib.folders) { f in
                     Text(verbatim: String(repeating: "\u{2003}", count: f.depth) + "\(f.name)  (\(f.count))")
@@ -446,7 +445,7 @@ struct ContentView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .disabled(lib.scope == nil || inRecent || inAdded)
-            .help("Folder, notes or bookmarks options")
+            .help("Folder options")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -462,17 +461,9 @@ struct ContentView: View {
                 emptyState
             } else {
                 List(lib.results, selection: $selection) { hit in
-                    HitRow(hit: hit, bookmarked: lib.isBookmarked(hit)) {
-                        lib.toggleBookmark(entry: hit.entry, path: hit.path.isEmpty ? nil : hit.path)
-                    }
+                    HitRow(hit: hit)
                 }
                 .contextMenu(forSelectionType: Int.self) { ids in
-                    if let h = hitFor(ids), !(h.path.isEmpty && h.entry == nil) {
-                        Button(lib.isBookmarked(h) ? "Remove Bookmark" : "Bookmark") {
-                            lib.toggleBookmark(entry: h.entry, path: h.path.isEmpty ? nil : h.path)
-                        }
-                        Divider()
-                    }
                     if let h = hitFor(ids), let n = h.note, !n.quoteText.isEmpty {
                         Button("Copy Quote with Citation") {
                             lib.copyQuote(n.quoteText, pageLabel: n.pageLabel, entry: h.entry, path: h.path.isEmpty ? nil : h.path)
@@ -512,6 +503,9 @@ struct ContentView: View {
                             .multilineTextAlignment(.center).foregroundStyle(.secondary)
                     } else if lib.results.isEmpty && inMyNotes {
                         Text("No notes yet.\nSelect text in a PDF and press H.")
+                            .multilineTextAlignment(.center).foregroundStyle(.secondary)
+                    } else if lib.results.isEmpty && inCited {
+                        Text(lib.citedTitle == nil ? "No draft open.\nOpen one in Writing (⌘2)." : "Nothing cited yet.\nIn Writing, type @ to cite a paper.")
                             .multilineTextAlignment(.center).foregroundStyle(.secondary)
                     }
                 }
@@ -744,12 +738,6 @@ struct ContentView: View {
         else if let p = viewer.path { lib.cite(entry: lib.bib.entry(forPath: p), path: p, style: style) }
     }
 
-    /// ⌘D: bookmark the paper being read (or take its bookmark off)
-    func toggleBookmark() {
-        if let e = entryOnly { lib.toggleBookmark(entry: e, path: nil) }
-        else if let p = viewer.path { lib.toggleBookmark(entry: lib.bib.entry(forPath: p), path: p) }
-    }
-
     func hitFor(_ ids: Set<Int>) -> Hit? {
         guard let id = ids.first else { return nil }
         return lib.results.first(where: { $0.id == id })
@@ -796,10 +784,6 @@ struct ContentView: View {
 
 struct HitRow: View {
     let hit: Hit
-    var bookmarked = false
-    /// clicking the bookmark under the picture
-    var onBookmark: (() -> Void)? = nil
-    @State private var hovering = false
     /// a picture for entries without a PDF
     private var symbol: String {
         if !hit.path.isEmpty { return "doc" }
@@ -817,23 +801,9 @@ struct HitRow: View {
                       symbol: symbol,
                       book: hit.path.isEmpty ? nil : hit.entry.flatMap { $0.type == "book" ? $0.title + "|" + ($0.people.first.map(BibEntry.lastName) ?? "") : nil })
                     .padding(.top, 2)
-                if let toggle = onBookmark, !(hit.path.isEmpty && hit.entry == nil) {
-                    // filled = bookmarked; the outline shows only on the row under the pointer, to keep the list quiet
-                    Button(action: toggle) {
-                        Image(systemName: bookmarked ? "bookmark.fill" : "bookmark")
-                            .font(.system(size: 12))
-                            .foregroundStyle(bookmarked ? HierarchicalShapeStyle.primary : HierarchicalShapeStyle.secondary)
-                            .frame(width: 36, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .opacity(bookmarked || hovering ? 1 : 0)
-                    .help(bookmarked ? "Remove bookmark (⌘D)" : "Bookmark this paper (⌘D)")
-                }
             }
             details
         }
-        .onHover { hovering = $0 }
     }
     var details: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -907,9 +877,9 @@ struct ReadmeCard: View {
         ("Add book pages",
          "Put photos of book pages in the Book Photos folder (File ▸ Open Book Photos Folder), and PDF Search takes them by itself. They become a searchable PDF of the book, in page order. Add one book at a time, or start each book’s photos with its copyright page. A new book always needs its copyright page."),
         ("Find",
-         "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), Recently Edited (papers you’ve worked on), or Bookmarked."),
-        ("Bookmark",
-         "Click the bookmark under a paper’s picture, or press ⌘D while reading it, to keep the papers for what you’re writing together. Search in ▸ Bookmarked (⇧⌘B) lists them. They’re kept in Bookmarks.md in your Papers folder, one [@key] per line; click again to remove one."),
+         "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), Recently Edited (papers you’ve worked on), or the papers your draft cites."),
+        ("Your references",
+         "In Writing, the References column lists every paper your draft cites with [@key], most cited first; click one to open it. Search in ▸ Cited in your draft searches just those papers (⇧⌘B). Papers you mean to use can go under a “To Use” heading at the end of the draft."),
         ("Read",
          "Click a result. Your search words are marked in orange; ⌘G jumps to the next one."),
         ("Highlight",
@@ -3046,55 +3016,9 @@ final class Viewer: ObservableObject {
 
 // MARK: - Library: the index and everything that talks to it
 
-/// Bookmarked papers, kept as a plain file: one `- [@key] Author (Year) Title` line each, in Bookmarks.md in the
-/// Papers folder. Deleting a line removes the bookmark. Old `[[@key]]` lines are still read.
-enum Bookmarks {
-    static var file: String { Paths.papers + "/Bookmarks.md" }
-    static let header = "# Bookmarks\n\nPapers bookmarked in PDF Search (the bookmark under each paper's picture, or ⌘D). Delete a line here to remove its bookmark.\n\n"
-
-    /// the keys linked in the text, in order, each once
-    static func keys(in text: String) -> [String] {
-        var out: [String] = [], seen = Set<String>()
-        for line in text.components(separatedBy: .newlines) {
-            if let k = key(of: line), seen.insert(k).inserted { out.append(k) }
-        }
-        return out
-    }
-
-    private static let keyPattern = try! NSRegularExpression(pattern: "\\[\\[?@([^\\]\\s|#;,]+)")
-    private static let oldLink = try! NSRegularExpression(pattern: "\\[\\[@([^\\]|#]+)(?:[|#][^\\]]*)?\\]\\]")
-
-    /// the first [@key] (or old [[@key]]) on a line
-    static func key(of line: String) -> String? {
-        let ns = line as NSString
-        guard let m = keyPattern.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        let k = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
-        return k.isEmpty ? nil : BibIndex.norm(k)
-    }
-
-    /// old [[@key]] / [[@key|alias]] links written as [@key]
-    static func converted(_ text: String) -> String {
-        oldLink.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "[@$1]")
-    }
-
-    /// The text with a line for `key` added at the end (nil only makes sure the header is there).
-    static func adding(_ newKey: String?, note: String, to text: String) -> String {
-        var t = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? header : text
-        guard let k = newKey, !keys(in: t).contains(k) else { return t }
-        if !t.hasSuffix("\n") { t += "\n" }
-        let n = note.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-        return t + "- [@\(k)]" + (n.isEmpty ? "" : " " + n) + "\n"
-    }
-
-    /// The text without the lines linking to `key`.
-    static func removing(_ gone: String, from text: String) -> String {
-        text.components(separatedBy: "\n").filter { Bookmarks.key(of: $0) != gone }.joined(separator: "\n")
-    }
-}
-
-/// 2.17: PDF Search no longer uses an Obsidian vault. At launch, library.bib and Bookmarks.md are moved out of the
-/// vault into the Papers folder (once): copied, checked byte for byte (bookmarks: the same keys), then the old file
-/// is renamed `….moved-to-Papers` so nothing goes on using it. Returns what was moved.
+/// 2.17: PDF Search no longer uses an Obsidian vault. At launch, library.bib is moved out of the vault into the
+/// Papers folder (once): copied, checked byte for byte, then the old file is renamed `library.bib.moved-to-Papers`
+/// so nothing goes on using it. (2.17.0 moved Bookmarks.md too; bookmarks are gone since 2.18.) Returns what was moved.
 enum LeavingObsidian {
     /// the Obsidian vault a folder is inside (the nearest folder at or above it holding `.obsidian`), if any
     static func vaultRoot(_ folder: String) -> String? {
@@ -3129,21 +3053,6 @@ enum LeavingObsidian {
                   fm.fileExists(atPath: oldBib + ".moved-to-Papers"), fm.fileExists(atPath: newBib) {
             // moved already on the other Mac: just use it
             UserDefaults.standard.removeObject(forKey: "libraryBib")
-        }
-        // Bookmarks.md
-        let notes = Paths.setting("notesFolder") ?? NSHomeDirectory() + "/Obsidian Vault/Literature"
-        if let vault = vaultRoot(notes) {
-            let oldMarks = vault + "/Bookmarks.md", newMarks = Bookmarks.file
-            if let text = try? String(contentsOfFile: oldMarks, encoding: .utf8) {
-                if !fm.fileExists(atPath: newMarks) {
-                    try? Bookmarks.converted(text).write(toFile: newMarks, atomically: true, encoding: .utf8)
-                }
-                if let now = try? String(contentsOfFile: newMarks, encoding: .utf8),
-                   Set(Bookmarks.keys(in: now)).isSuperset(of: Bookmarks.keys(in: text)) {
-                    try? fm.moveItem(atPath: oldMarks, toPath: oldMarks + ".moved-to-Papers")
-                    moved.append("Bookmarks.md")
-                }
-            }
         }
         return moved
     }
@@ -3333,12 +3242,12 @@ final class Library: ObservableObject {
     /// the "Search in ▸ Recently Edited" choice: papers you've highlighted or written notes in, newest first
     static let recentScope = "\u{1}recent"
     static let addedScope = "\u{1}added"
-    /// the "Search in ▸ Bookmarked" choice: papers listed in Bookmarks.md
-    static let bookmarksScope = "\u{1}bookmarks"
-    /// keys of bookmarked papers (a PDF with no details goes by its file name, as its paper note does)
-    @Published private(set) var bookmarks: Set<String> = []
-    /// bumped by Edit ▸ Bookmark This Paper (⌘D)
-    @Published var bookmarkRequest = 0
+    /// the "Search in ▸ Cited in …" choice: the papers the draft open in Writing cites
+    static let citedScope = "\u{1}cited"
+    /// keys cited in the draft open in Writing, with how often (set by `Writing`)
+    @Published private(set) var cited: [String: Int] = [:]
+    /// that draft's title (nil: none open)
+    @Published private(set) var citedTitle: String?
 
     @Published var query = "" { didSet { if query != oldValue { scheduleSearch() } } }
     @Published private(set) var results: [Hit] = []
@@ -3416,11 +3325,9 @@ final class Library: ObservableObject {
             }
         }
         refresh()
-        loadBookmarks()
         // pick up edits to library.bib (or new reference .bib files) whenever the app comes to the front
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.reloadBib()
-            self?.loadBookmarks()      // lines deleted from Bookmarks.md by hand
             self?.checkPhotoInbox()
             self?.syncOwnNotesSoon()   // what you wrote in your paper notes since
         }
@@ -3825,76 +3732,29 @@ final class Library: ObservableObject {
         }
     }
 
-    // MARK: bookmarks (kept in Bookmarks.md in the Papers folder, one [@key] per line)
+    // MARK: the papers your draft cites
 
-    /// Reads Bookmarks.md. Called at launch and whenever the app comes to the front.
-    func loadBookmarks() {
-        let text = (try? String(contentsOfFile: Bookmarks.file, encoding: .utf8)) ?? ""
-        let keys = Set(Bookmarks.keys(in: text))
-        // the stick unplugged: keep what was there rather than showing nothing bookmarked
-        if keys.isEmpty && !FileManager.default.fileExists(atPath: (Bookmarks.file as NSString).deletingLastPathComponent) { return }
-        guard keys != bookmarks else { return }
-        bookmarks = keys
-        if scope == Library.bookmarksScope { runSearchNow() }
+    /// From `Writing`: the keys cited in the open draft (empty and nil when none is open).
+    func setCited(_ counts: [String: Int], title: String?) {
+        guard counts != cited || title != citedTitle else { return }
+        let keysChanged = Set(counts.keys) != Set(cited.keys)
+        cited = counts
+        citedTitle = title
+        if scope == Library.citedScope && (keysChanged || counts.isEmpty) { runSearchNow() }
     }
 
-    /// The key a paper is bookmarked under: its library key, or for a PDF with no details its file name.
-    func bookmarkKey(entry: BibEntry?, path: String?) -> String? {
-        var e = entry ?? path.flatMap { bib.entry(forPath: $0) }
-        if let x = e, !x.inLibrary, let f = path ?? x.file, let l = bib.entry(forPath: f), l.inLibrary { e = l }
-        if let x = e { return x.inLibrary ? x.key : nil }
-        guard let p = path, !p.isEmpty else { return nil }
-        return BibIndex.norm(((p as NSString).lastPathComponent as NSString).deletingPathExtension)
-    }
-
-    func isBookmarked(_ h: Hit) -> Bool {
-        guard !bookmarks.isEmpty, let k = bookmarkKey(entry: h.entry, path: h.path.isEmpty ? nil : h.path) else { return false }
-        return bookmarks.contains(k)
-    }
-
-    /// Bookmark a paper, or take its bookmark off. A reference entry (e.g. a conference archive's) joins library.bib
-    /// first, as it does when cited.
-    func toggleBookmark(entry: BibEntry?, path: String?) {
-        var entry = entry ?? path.flatMap { bib.entry(forPath: $0) }
-        if let e = entry, !e.inLibrary, bookmarkKey(entry: e, path: path) == nil {
-            guard let r = ensureInLibrary(e) else { return }
-            entry = r.entry
-        }
-        guard let key = bookmarkKey(entry: entry, path: path) else { return }
-        let file = Bookmarks.file
-        let dir = (file as NSString).deletingLastPathComponent
-        guard FileManager.default.fileExists(atPath: dir) else {
-            showFlash("Couldn't save the bookmark: \(dir) isn't there (is the drive plugged in?)", seconds: 8)
-            return
-        }
-        let text = (try? String(contentsOfFile: file, encoding: .utf8)) ?? ""
-        let on = !Bookmarks.keys(in: text).contains(key)
-        let title = entry.map { ($0.shortCite + " " + $0.title).trimmingCharacters(in: .whitespaces) }
-            ?? ((path ?? "") as NSString).lastPathComponent
-        let new = on ? Bookmarks.adding(key, note: title, to: text) : Bookmarks.removing(key, from: text)
-        do {
-            try new.write(toFile: file, atomically: true, encoding: .utf8)
-        } catch {
-            showFlash("Couldn't save the bookmark: \(error.localizedDescription)", seconds: 8)
-            return
-        }
-        bookmarks = Set(Bookmarks.keys(in: new))
-        showFlash(on ? "Bookmarked @\(key)" : "Removed the bookmark from @\(key)")
-        if scope == Library.bookmarksScope { runSearchNow() }
-    }
-
-    /// For Search in ▸ Bookmarked (main thread): the PDFs to list, and entries with no PDF (with their place in bib.entries).
-    private func bookmarkedPapers(bib: BibIndex, indexed: Set<String>) -> (paths: Set<String>, entries: [(Int, BibEntry)]) {
+    /// For Search in ▸ Cited in… (main thread): the PDFs to list, and entries with no PDF (with their place in bib.entries).
+    private func citedPapers(bib: BibIndex, indexed: Set<String>) -> (paths: Set<String>, entries: [(Int, BibEntry)]) {
         var paths = Set<String>(), entries: [(Int, BibEntry)] = [], stems = Set<String>()
         let lib = Paths.libraryFolder
-        for key in bookmarks {
+        for key in cited.keys.map(BibIndex.norm) {
             guard let e = bib.libraryByStem[key] else { stems.insert(key); continue }
             if let f = e.file, indexed.contains(BibIndex.norm(f)) { paths.insert(BibIndex.norm(f)) }
             else if indexed.contains(BibIndex.norm(lib + "/" + key + ".pdf")) { paths.insert(BibIndex.norm(lib + "/" + key + ".pdf")) }
             else if let i = bib.entries.firstIndex(where: { $0.inLibrary && $0.key == key }) { entries.append((i, e)) }
         }
         if !stems.isEmpty {
-            // PDFs with no details are bookmarked by file name
+            // a key that's a PDF's file name (a PDF with no details)
             for p in indexed where stems.contains(((p as NSString).lastPathComponent as NSString).deletingPathExtension)
                 && bib.entry(forPath: p)?.inLibrary != true {
                 paths.insert(p)
@@ -4129,7 +3989,7 @@ final class Library: ObservableObject {
             self.docCount = n
             self.folders = f
             self.indexedPaths = paths
-            if let s = self.scope, s != Library.myNotesScope, s != Library.recentScope, s != Library.addedScope, s != Library.bookmarksScope,
+            if let s = self.scope, s != Library.myNotesScope, s != Library.recentScope, s != Library.addedScope, s != Library.citedScope,
                !f.contains(where: { $0.path == s }) { self.scope = nil }
         }
     }
@@ -4226,11 +4086,12 @@ final class Library: ObservableObject {
         let myNotes = self.scope == Library.myNotesScope
         let added = self.scope == Library.addedScope
         let recent = self.scope == Library.recentScope || added
-        let marked = self.scope == Library.bookmarksScope
+        let marked = self.scope == Library.citedScope
         let scope = (!myNotes && !recent && !marked) ? self.scope : nil
         let bib = self.bib
         let indexed = self.indexedPaths
-        let wanted: (paths: Set<String>, entries: [(Int, BibEntry)]) = marked ? bookmarkedPapers(bib: bib, indexed: indexed) : (paths: Set<String>(), entries: [])
+        let wanted: (paths: Set<String>, entries: [(Int, BibEntry)]) = marked ? citedPapers(bib: bib, indexed: indexed) : (paths: Set<String>(), entries: [])
+        let counts = Dictionary(cited.map { (BibIndex.norm($0.key), $0.value) }, uniquingKeysWith: +)
         readQ.async {
             let (fts, terms0, parts0) = Library.parse(q)
             let empty = q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -4265,7 +4126,7 @@ final class Library: ObservableObject {
                 return out
             }
             if marked {
-                // bookmarked papers, by author; typing searches just those
+                // the papers the draft cites, most cited first; typing searches just those
                 var hits: [Hit]
                 if empty {
                     hits = self.reader.allFiles(scope: nil).filter { wanted.paths.contains(BibIndex.norm($0.path)) }
@@ -4283,7 +4144,13 @@ final class Library: ObservableObject {
                 for (i, e) in wanted.entries where empty || (!fts.isEmpty && Library.detailsMatch(bib.searchBlobs[i], groups)) {
                     hits.append(Hit(id: -(i + 1), path: "", page: 0, badge: e.kindLabel + " · no PDF", snippet: nil, entry: e))
                 }
-                if empty { hits.sort { $0.sortKey.localizedStandardCompare($1.sortKey) == .orderedAscending } }
+                if empty {
+                    func n(_ h: Hit) -> Int {
+                        let k = h.entry?.key ?? ((h.path as NSString).lastPathComponent as NSString).deletingPathExtension
+                        return counts[BibIndex.norm(k)] ?? 0
+                    }
+                    hits.sort { n($0) != n($1) ? n($0) > n($1) : $0.sortKey.localizedStandardCompare($1.sortKey) == .orderedAscending }
+                }
                 DispatchQueue.main.async {
                     guard g == self.searchGen else { return }
                     self.results = hits
@@ -5403,6 +5270,10 @@ enum SelfTest {
             let em = WritingMarkup.emphasis("a *b c* and **d** e_f_g _h_").map { "\($0.marker)" }.joined()
             let on = WritingMarkup.toggle("say word now", selection: NSRange(location: 4, length: 5), marker: "*")
             let off = WritingMarkup.toggle("say *word* now", selection: NSRange(location: 5, length: 4), marker: "*")
+            let refText = "[@b2020x] and [see @a2019y, p. 2; @b2020x] then @b2020x and [[@c2021z]], [@a2019y]"
+            var refCounts: [String: Int] = [:]
+            for l in WritingMarkup.markup(refText).links { if case .paper(let k, _) = l.target { refCounts[k, default: 0] += 1 } }
+            print("SELFTEST writing references: \(refCounts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.map { "\($0.key) \($0.value)" }) (expect [b2020x 3, a2019y 2, c2021z 1])")
             print("SELFTEST writing format: \(em) \(on.with) \(off.range.location),\(off.range.length) \(off.with) (expect 121 *word* 4,6 word)")
             print("SELFTEST writing: \(m.headings.count) \(links) \(WritingMarkup.wordCount(text)) \(cite) \(note) \(WritingMarkup.citation("k", in: "a @sm", at: 2)) \(WritingMarkup.fileName("On: Barad/Cut")) (expect 1 [smith2020a p97, jones2019b, lee2021c] 12 @smi [@k] [@k] On- Barad-Cut)")
         }
@@ -5418,15 +5289,6 @@ enum SelfTest {
             let back = BibParser.parse(out, inLibrary: true)
             let second = back.count > 1 ? "\(back[1].type) \(back[1].fields["author"] ?? "-")" : "-"
             print("SELFTEST edit details: \(back.count) \(back.map { $0.key }) \(second) (expect 3 [a, blasser2015stores, c] mastersthesis Blasser, Peter)")
-        }
-        do {
-            var t = Bookmarks.adding("smith2020a", note: "Smith (2020) A", to: "")
-            t = Bookmarks.adding("jones2019b", note: "Jones (2019) B", to: t)
-            t = Bookmarks.adding("smith2020a", note: "again", to: t)
-            let mixed = t + "- [[@lee2021c|Lee]] by hand\n"
-            let gone = Bookmarks.removing("smith2020a", from: mixed)
-            let conv = Bookmarks.converted("- [[@lee2021c|Lee]] by hand, [[@x2020y#p]]")
-            print("SELFTEST bookmarks: \(Bookmarks.keys(in: mixed)) \(Bookmarks.keys(in: gone)) \(gone.hasPrefix("# Bookmarks")) \(t.contains("- [@smith2020a] Smith")) \(conv) (expect [\"smith2020a\", \"jones2019b\", \"lee2021c\"] [\"jones2019b\", \"lee2021c\"] true true - [@lee2021c] by hand, [@x2020y])")
         }
         // the marker on an ordinary PDF (how page numbers get fixed on existing papers)
         if let doc2 = PDFDocument(data: BookPhotos.pageData(p41) ?? Data()), let only = doc2.page(at: 0) {
@@ -6485,6 +6347,15 @@ final class DraftTarget: ObservableObject {
     @Published var title: String?
 }
 
+/// A paper cited in the open draft, and how often.
+struct CitedPaper: Identifiable, Equatable {
+    let key: String
+    let count: Int
+    let entry: BibEntry?
+    var id: String { key }
+    static func == (a: CitedPaper, b: CitedPaper) -> Bool { a.key == b.key && a.count == b.count && (a.entry == nil) == (b.entry == nil) }
+}
+
 /// A Markdown file in the Writing folder.
 struct WNote: Identifiable, Equatable {
     let path: String
@@ -6505,6 +6376,9 @@ final class Writing: ObservableObject {
     @Published private(set) var found: [WNote]?
     @Published private(set) var words = 0
     @Published private(set) var status = ""
+    /// the papers the open draft cites: most cited first, keys not in library.bib last
+    @Published private(set) var references: [CitedPaper] = []
+    private var refWork: DispatchWorkItem?
 
     /// the editor, while the window is open
     weak var editor: WritingTextView?
@@ -6572,6 +6446,7 @@ final class Writing: ObservableObject {
                 words = WritingMarkup.wordCount(t)
                 editorPath = nil
                 objectWillChange.send()
+                updateReferences(now: true)
             }
         }
         if found != nil { runSearch() }
@@ -6610,6 +6485,41 @@ final class Writing: ObservableObject {
         status = ""
         DraftTarget.shared.title = currentTitle
         UserDefaults.standard.set(path, forKey: "writingOpen")
+        updateReferences(now: true)
+    }
+
+    /// Counts the citations in the open draft (a moment after typing stops) and tells the Reading side.
+    private func updateReferences(now: Bool = false) {
+        refWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.countReferences() }
+        refWork = work
+        if now { work.perform() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work) }
+    }
+
+    private func countReferences() {
+        guard current != nil else {
+            if !references.isEmpty { references = [] }
+            Library.shared.setCited([:], title: nil)
+            return
+        }
+        var counts: [String: Int] = [:], order: [String] = []
+        for l in WritingMarkup.markup(text).links {
+            if case .paper(let k, _) = l.target {
+                if counts[k] == nil { order.append(k) }
+                counts[k, default: 0] += 1
+            }
+        }
+        let bib = Library.shared.bib
+        let list = order.enumerated().map { (i, k) -> (Int, CitedPaper) in
+            (i, CitedPaper(key: k, count: counts[k] ?? 0, entry: bib.libraryByStem[k] ?? bib.libraryByStem[BibIndex.norm(k)]))
+        }
+        let sorted = list.sorted { a, b in
+            if (a.1.entry == nil) != (b.1.entry == nil) { return a.1.entry != nil }
+            if a.1.count != b.1.count { return a.1.count > b.1.count }
+            return a.0 < b.0
+        }.map { $0.1 }
+        if sorted != references { references = sorted }
+        Library.shared.setCited(counts, title: currentTitle)
     }
 
     private func close() {
@@ -6621,12 +6531,14 @@ final class Writing: ObservableObject {
         status = ""
         DraftTarget.shared.title = nil
         UserDefaults.standard.removeObject(forKey: "writingOpen")
+        updateReferences(now: true)
     }
 
     /// The editor's text changed: saved a second after typing stops.
     func edited(_ t: String) {
         text = t
         words = WritingMarkup.wordCount(t)
+        updateReferences()
         if !status.isEmpty { status = "" }
         saveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.flush() }
@@ -6639,11 +6551,20 @@ final class Writing: ObservableObject {
         saveWork?.cancel()
         saveWork = nil
         guard let p = current, text != savedText else { return }
+        // changed on disk since it was read or saved here (another app, the other Mac): keep that version beside it
+        var kept: String?
+        if let d = date(of: p), let was = savedDate, d != was, let other = read(p), other != savedText, other != text {
+            let base = (p as NSString).deletingPathExtension + " (changed outside PDF Search)"
+            var copy = base + ".md", n = 2
+            while FileManager.default.fileExists(atPath: copy) { copy = base + " \(n).md"; n += 1 }
+            if (try? other.write(toFile: copy, atomically: true, encoding: .utf8)) != nil { kept = Writing.title(of: copy) }
+        }
         do {
             try text.write(toFile: p, atomically: true, encoding: .utf8)
             savedText = text
             savedDate = date(of: p)
-            status = "Saved"
+            status = kept.map { "Saved. The version changed outside PDF Search is kept as “\($0)”" } ?? "Saved"
+            if kept != nil { reload() }
             cache[p] = nil
             if found == nil, let i = notes.firstIndex(where: { $0.path == p }) {
                 var n = notes.remove(at: i)
@@ -6723,6 +6644,7 @@ final class Writing: ObservableObject {
             savedDate = date(of: new)
             DraftTarget.shared.title = currentTitle
             UserDefaults.standard.set(new, forKey: "writingOpen")
+            updateReferences(now: true)
         }
         reload()
     }
@@ -6849,6 +6771,7 @@ final class Writing: ObservableObject {
         text = ns.replacingCharacters(in: NSRange(location: at, length: 0), with: piece)
         lastSelection = NSRange(location: at + (piece as NSString).length, length: 0)
         words = WritingMarkup.wordCount(text)
+        updateReferences(now: true)
         flush()
         return true
     }
@@ -7080,6 +7003,7 @@ struct WritingEditor: NSViewRepresentable {
 /// The Writing side of the window (⌘2): your notes and drafts, plain Markdown files in the Writing folder.
 struct WritingView: View {
     @ObservedObject private var w = Writing.shared
+    @AppStorage("showReferences") private var showReferences = true
 
     private var folderShown: String { w.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
 
@@ -7096,6 +7020,12 @@ struct WritingView: View {
             ToolbarItem(placement: .primaryAction) {
                 Button { w.newNote() } label: { Label("New Note", systemImage: "square.and.pencil") }
                     .help("New note (⌘N)")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: $showReferences) { Text("References") }
+                    .toggleStyle(.button)
+                    .disabled(w.current == nil)
+                    .help("Show or hide the papers this draft cites")
             }
         }
         .onAppear {
@@ -7144,6 +7074,7 @@ struct WritingView: View {
 
     @ViewBuilder private var detail: some View {
         if let p = w.current {
+            HStack(spacing: 0) {
             VStack(spacing: 0) {
                 WritingEditor(path: p)
                 Divider()
@@ -7158,6 +7089,11 @@ struct WritingView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
             }
+            if showReferences {
+                Divider()
+                ReferencesColumn()
+            }
+            }
         } else {
             VStack(spacing: 10) {
                 Text("Nothing open").font(.title3)
@@ -7168,6 +7104,61 @@ struct WritingView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+/// The right-hand column in Writing: every paper the open draft cites, most cited first. Click one to open it.
+struct ReferencesColumn: View {
+    @ObservedObject private var w = Writing.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("References").font(.headline)
+                Spacer()
+                Text("\(w.references.count)").foregroundStyle(.secondary).monospacedDigit()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            Divider()
+            if w.references.isEmpty {
+                Text("Papers you cite with @ appear here, most cited first.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(12)
+                Spacer()
+            } else {
+                List(w.references) { r in
+                    ReferenceRow(ref: r)
+                        .contentShape(Rectangle())
+                        .onTapGesture { w.openPaper(r.key, page: "") }
+                }
+            }
+        }
+        .frame(width: 270)
+    }
+}
+
+struct ReferenceRow: View {
+    let ref: CitedPaper
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                if let e = ref.entry {
+                    Text(e.shortCite).lineLimit(1)
+                    Text(e.title).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                } else {
+                    Text("@" + ref.key).foregroundStyle(.orange).lineLimit(1)
+                    Text("Not in library.bib").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            Text("\(ref.count)×").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+        .help(ref.entry == nil ? "@\(ref.key) isn't in library.bib" : "Cited \(ref.count) times. Click to open the paper.")
     }
 }
 
