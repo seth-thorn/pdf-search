@@ -329,7 +329,8 @@ struct ContentView: View {
         }
         .onChange(of: selection) { _ in showSelected() }
         .onChange(of: lib.terms) { _ in
-            if !findMode, let p = viewer.path { viewer.show(path: p, terms: lib.terms, page: 0) }
+            // only when the words really differ from what's marked (a reload would jump to the first match)
+            if !findMode, let p = viewer.path, lib.terms != viewer.shownTerms { viewer.show(path: p, terms: lib.terms, page: 0) }
         }
         .onChange(of: lib.findRequest) { _ in openFind() }
         .onChange(of: lib.citeRequest) { _ in cite(.pandoc) }
@@ -2448,6 +2449,12 @@ final class Viewer: ObservableObject {
     /// The zoom the user chose by pinching / ⌘+ / ⌘−. nil = fit to window.
     private var userScale: CGFloat?
     private var settingScale = false
+    /// on the Writing side the PDF view is out of the window; zoom and frame changes then aren't the reader's
+    private var parked = false
+    /// the words marked in the PDF on screen
+    private(set) var shownTerms: [String] = []
+    /// where the reader was (page, place on it, zoom) when Writing was opened: put back on return
+    private var parkedPlace: (dest: PDFDestination, scale: CGFloat, userScale: CGFloat?)?
     private var observers: [NSObjectProtocol] = []
     private var mouseMonitor: Any?
 
@@ -2477,13 +2484,13 @@ final class Viewer: ObservableObject {
         let nc = NotificationCenter.default
         // Any zoom we didn't set ourselves came from the user: remember it.
         observers.append(nc.addObserver(forName: .PDFViewScaleChanged, object: pdfView, queue: nil) { [weak self] _ in
-            guard let self = self, !self.settingScale, self.pdfView.document != nil else { return }
+            guard let self = self, !self.settingScale, !self.parked, self.pdfView.window != nil, self.pdfView.document != nil else { return }
             self.userScale = self.pdfView.scaleFactor
         })
         // While nothing has been zoomed, keep the page fitted when the window or sidebar changes size.
         pdfView.postsFrameChangedNotifications = true
         observers.append(nc.addObserver(forName: NSView.frameDidChangeNotification, object: pdfView, queue: nil) { [weak self] _ in
-            guard let self = self, self.userScale == nil else { return }
+            guard let self = self, self.userScale == nil, !self.parked, self.pdfView.window != nil else { return }
             self.applyScale()
         })
         observers.append(nc.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
@@ -2894,6 +2901,38 @@ final class Viewer: ObservableObject {
         settingScale = false
     }
 
+    /// Going to Writing: remember exactly where the reader is, before the PDF view leaves the window.
+    func park() {
+        guard !parked else { return }
+        if pdfView.document != nil, pdfView.window != nil, let d = pdfView.currentDestination {
+            parkedPlace = (d, pdfView.scaleFactor, userScale)
+        } else {
+            parkedPlace = nil
+        }
+        parked = true
+    }
+
+    /// Back to Reading: the same page, place and zoom, once the view is back in the window and laid out.
+    func unpark() {
+        guard parked else { return }
+        let place = parkedPlace
+        for delay in [0.05, 0.3] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, let p = place, self.pdfView.window != nil,
+                      let page = p.dest.page, page.document != nil, page.document === self.pdfView.document else { return }
+                self.settingScale = true
+                self.userScale = p.userScale
+                self.pdfView.scaleFactor = p.scale
+                self.settingScale = false
+                self.pdfView.go(to: p.dest)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.parked = false
+            self?.parkedPlace = nil
+        }
+    }
+
     func zoomToFit() {
         userScale = nil
         applyScale()
@@ -2909,6 +2948,7 @@ final class Viewer: ObservableObject {
         let sameDoc = (path == self.path) && pdfView.document != nil
         let keepPage = sameDoc ? pdfView.currentPage.flatMap { pdfView.document?.index(for: $0) } : nil
         self.path = path
+        self.shownTerms = terms
         self.title = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
 
         queue.async {
@@ -3272,7 +3312,12 @@ final class Library: ObservableObject {
     @Published private(set) var linkRequest: LinkRequest?
     /// Reading or Writing (the switch at the top of the window); kept for next time
     @Published var page: AppPage = AppPage(rawValue: UserDefaults.standard.string(forKey: "page") ?? "") ?? .reading {
-        didSet { if page != oldValue { UserDefaults.standard.set(page.rawValue, forKey: "page") } }
+        didSet {
+            guard page != oldValue else { return }
+            UserDefaults.standard.set(page.rawValue, forKey: "page")
+            // runs before the window redraws, so the PDF's place is taken while it's still on screen
+            if page == .writing { Viewer.current?.park() } else { Viewer.current?.unpark() }
+        }
     }
     private var lastLinkTime = Date.distantPast
     /// everything in library.bib and any reference .bib files (e.g. a conference archive's)
