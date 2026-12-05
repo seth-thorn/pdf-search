@@ -305,6 +305,8 @@ struct ContentView: View {
     @AppStorage("showMargin") private var showMargin = true
     @AppStorage("marginWidth") private var marginWidth: Double = 290
     @State private var showReadme = false
+    /// the paper whose details are being edited (Edit Details…)
+    @State private var editing: BibEntry?
     /// a library entry with no PDF (e.g. a book), shown as a card instead of a PDF
     @State private var entryOnly: BibEntry?
     @State private var findText = ""
@@ -366,6 +368,7 @@ struct ContentView: View {
         .onChange(of: lib.openNoteRequest) { _ in openPaperNote() }
         .onChange(of: lib.readmeRequest) { _ in showReadme = true }
         .sheet(isPresented: $showReadme) { ReadmeCard() }
+        .sheet(item: $editing) { e in EditDetailsView(entry: e) { editing = nil } }
         .sheet(item: $lib.pageQuestions) { batch in
             PageNumberSheet(batch: batch) { answers in
                 lib.pageQuestions = nil
@@ -479,6 +482,9 @@ struct ContentView: View {
                         Button(Marginalia.notesInVault ? "Open in Obsidian" : "Open Paper Note") { lib.openPaperNote(for: h) }
                     }
                     Divider()
+                    if let h = hitFor(ids), let e = h.entry, e.inLibrary {
+                        Button("Edit Details…") { editing = e }
+                    }
                     if let id = ids.first, let h = lib.results.first(where: { $0.id == id }), !h.path.isEmpty, h.entry == nil {
                         Button("Look Up Citation Details…") { lib.requestAdd([URL(fileURLWithPath: h.path)]) }
                     }
@@ -4116,8 +4122,38 @@ final class Library: ObservableObject {
         let indexed = self.indexedPaths
         let wanted: (paths: Set<String>, entries: [(Int, BibEntry)]) = marked ? bookmarkedPapers(bib: bib, indexed: indexed) : (paths: Set<String>(), entries: [])
         readQ.async {
-            let (fts, terms, parts) = Library.parse(q)
+            let (fts, terms0, parts0) = Library.parse(q)
             let empty = q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            // near misses ("Blaser" → also "Blasser"), and what the details of each paper must hold
+            let wide = Library.widen(parts: parts0, terms: terms0, vocab: Library.detailWords(bib))
+            let parts = wide.parts, terms = wide.terms, groups = wide.groups
+            let together = Library.togetherPhrase(q).map { self.reader.fileIDs(matching: $0, scope: nil) } ?? []
+            // what was typed first; papers found only through a near miss after them
+            func found(_ scope: String?) -> [Hit] {
+                let exact = self.reader.search(all: parts0, scope: scope)
+                guard parts != parts0 else { return exact }
+                let have = Set(exact.map { $0.id })
+                return exact + self.reader.search(all: parts, scope: scope).filter { !have.contains($0.id) }
+            }
+            // a paper whose details match but whose text doesn't (a scan without text, a name only on the cover)
+            func detailHits(_ have: [Hit], allowed: (Int) -> Bool, scope: String?) -> [Hit] {
+                guard !groups.isEmpty else { return [] }
+                let listed = Set(have.map { BibIndex.norm($0.path) })
+                var byPath: [String: Int]? = nil
+                var out: [Hit] = []
+                for (i, e) in bib.entries.enumerated() where i < bib.searchBlobs.count {
+                    guard let f = e.file, Library.detailsMatch(bib.searchBlobs[i], groups) else { continue }
+                    let p = BibIndex.norm(f)
+                    guard indexed.contains(p), !listed.contains(p) else { continue }
+                    if byPath == nil {
+                        byPath = Dictionary(self.reader.allFiles(scope: scope).map { (BibIndex.norm($0.path), $0.id) },
+                                            uniquingKeysWith: { a, _ in a })
+                    }
+                    guard let id = byPath?[p], allowed(id), !out.contains(where: { $0.id == id }) else { continue }
+                    out.append(Hit(id: id, path: f, page: 0, badge: "in details", snippet: nil, entry: e))
+                }
+                return out
+            }
             if marked {
                 // bookmarked papers, by author; typing searches just those
                 var hits: [Hit]
@@ -4126,12 +4162,15 @@ final class Library: ObservableObject {
                 } else if fts.isEmpty {
                     hits = []
                 } else {
-                    hits = self.reader.search(all: parts, scope: nil).filter { wanted.paths.contains(BibIndex.norm($0.path)) }
+                    hits = found(nil).filter { wanted.paths.contains(BibIndex.norm($0.path)) }
                     self.attachNotes(&hits, fts: fts, scope: nil, bib: bib, indexed: indexed)
                 }
                 for i in hits.indices where hits[i].entry == nil { hits[i].entry = bib.entry(forPath: hits[i].path) }
-                let folded = terms.map(BibIndex.fold).filter { !$0.isEmpty }
-                for (i, e) in wanted.entries where empty || (!fts.isEmpty && Library.entryMatches(bib.searchBlobs[i], folded)) {
+                if !empty {
+                    hits += detailHits(hits, allowed: { _ in true }, scope: nil).filter { wanted.paths.contains(BibIndex.norm($0.path)) }
+                    hits = Library.rank(hits, groups: groups, together: together, bib: bib)
+                }
+                for (i, e) in wanted.entries where empty || (!fts.isEmpty && Library.detailsMatch(bib.searchBlobs[i], groups)) {
                     hits.append(Hit(id: -(i + 1), path: "", page: 0, badge: e.kindLabel + " · no PDF", snippet: nil, entry: e))
                 }
                 if empty { hits.sort { $0.sortKey.localizedStandardCompare($1.sortKey) == .orderedAscending } }
@@ -4146,21 +4185,27 @@ final class Library: ObservableObject {
             if recent {
                 // papers you've worked on (or added), newest first; typing searches just those
                 let rec = added ? self.reader.addedFiles() : self.reader.recentFiles()
+                let times = Dictionary(rec.map { ($0.id, $0.time) }, uniquingKeysWith: { a, b in max(a, b) })
                 var hits: [Hit]
                 if empty {
                     hits = rec.map { Hit(id: $0.id, path: $0.path, page: 0, badge: Library.when($0.time), snippet: nil) }
                 } else if fts.isEmpty {
                     hits = []
                 } else {
-                    let times = Dictionary(rec.map { ($0.id, $0.time) }, uniquingKeysWith: { a, b in max(a, b) })
-                    hits = self.reader.search(all: parts, scope: nil)
+                    // typing: best match first (only among these papers)
+                    hits = found(nil)
                         .compactMap { h -> Hit? in
                             guard let t = times[h.id] else { return nil }
                             return Hit(id: h.id, path: h.path, page: h.page, badge: Library.when(t), snippet: h.snippet)
                         }
-                        .sorted { (times[$0.id] ?? 0) > (times[$1.id] ?? 0) }
                 }
                 for i in hits.indices { hits[i].entry = bib.entry(forPath: hits[i].path) }
+                if !empty {
+                    hits += detailHits(hits, allowed: { times[$0] != nil }, scope: nil).map { h in
+                        Hit(id: h.id, path: h.path, page: 0, badge: Library.when(times[h.id] ?? 0), snippet: nil, entry: h.entry)
+                    }
+                    hits = Library.rank(hits, groups: groups, together: together, bib: bib)
+                }
                 DispatchQueue.main.async {
                     guard g == self.searchGen else { return }
                     self.results = hits
@@ -4186,25 +4231,27 @@ final class Library: ObservableObject {
             } else if fts.isEmpty {
                 hits = []
             } else {
-                hits = self.reader.search(all: parts, scope: scope)
+                hits = found(scope)
                 self.attachNotes(&hits, fts: fts, scope: scope, bib: bib, indexed: indexed)
             }
             for i in hits.indices where hits[i].entry == nil { hits[i].entry = bib.entry(forPath: hits[i].path) }
             // library entries without an indexed PDF (books etc.) belong to the Library folder
             let lib = Paths.libraryFolder
             if scope == nil || scope == lib || lib.hasPrefix(scope! + "/") {
-                let folded = terms.map(BibIndex.fold).filter { !$0.isEmpty }
                 let listed = Set(hits.compactMap { $0.path.isEmpty ? $0.entry?.key : nil })
                 for (i, e) in bib.entries.enumerated() where e.inLibrary {
                     if listed.contains(e.key) { continue }
                     if let f = e.file, indexed.contains(BibIndex.norm(f)) { continue }
                     if indexed.contains(BibIndex.norm(lib + "/" + e.key + ".pdf")) { continue }
-                    if !empty && !Library.entryMatches(bib.searchBlobs[i], folded) { continue }
+                    if !empty && !Library.detailsMatch(bib.searchBlobs[i], groups) { continue }
                     hits.append(Hit(id: -(i + 1), path: "", page: 0, badge: e.kindLabel + " · no PDF", snippet: nil, entry: e))
                 }
             }
             if empty {
                 hits.sort { $0.sortKey.localizedStandardCompare($1.sortKey) == .orderedAscending }
+            } else {
+                hits += detailHits(hits, allowed: { _ in true }, scope: scope)
+                hits = Library.rank(hits, groups: groups, together: together, bib: bib)
             }
             let n = self.reader.count(scope: scope)
             DispatchQueue.main.async {
@@ -4233,6 +4280,7 @@ final class Library: ObservableObject {
         }
         let rest = re.stringByReplacingMatches(in: q, range: full, withTemplate: " ")
             .replacingOccurrences(of: "\"", with: " ")
+        var little: [String] = []
         for w in rest.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == ";" }) {
             let word = String(w)
             guard hasWordChars(word) else { continue }
@@ -4240,12 +4288,127 @@ final class Library: ObservableObject {
                 // a #tag is its own term (My Notes keeps only notes really tagged with it)
                 let tag = String(word.drop(while: { $0 == "#" }))
                 if hasWordChars(tag) { parts.append("\"\(tag)\""); terms.append(tag) }
+            } else if stopWords.contains(word.lowercased()) {
+                little.append(word)                // "the", "at": left out, unless they're all there is
             } else {
                 parts.append("\"\(word)\"*")      // FTS5: * means the word may go on
                 terms.append(word)
             }
         }
+        if parts.isEmpty {
+            for word in little { parts.append("\"\(word)\"*"); terms.append(word) }
+        }
         return (parts.joined(separator: " "), terms, parts)
+    }
+
+    /// Little words a search leaves out (unless they're in "quotes" or all there is): nearly every paper has them.
+    static let stopWords: Set<String> = ["a", "an", "the", "and", "or", "of", "at", "in", "on", "to", "for", "by", "with",
+                                         "from", "as", "is", "are", "was", "were", "be", "it", "its", "this", "that",
+                                         "into", "about", "but", "not", "no"]
+
+    /// How many single-letter changes (a letter added, dropped, changed, or two swapped) turn one word into another.
+    static func editDistance(_ a: String, _ b: String) -> Int {
+        let x = Array(a), y = Array(b)
+        if x.isEmpty { return y.count }
+        if y.isEmpty { return x.count }
+        var d = [[Int]](repeating: [Int](repeating: 0, count: y.count + 1), count: x.count + 1)
+        for i in 0...x.count { d[i][0] = i }
+        for j in 0...y.count { d[0][j] = j }
+        for i in 1...x.count {
+            for j in 1...y.count {
+                let cost = x[i - 1] == y[j - 1] ? 0 : 1
+                d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+                if i > 1, j > 1, x[i - 1] == y[j - 2], x[i - 2] == y[j - 1] { d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1) }
+            }
+        }
+        return d[x.count][y.count]
+    }
+
+    /// Words in your library's details (names, titles, keys) that a rare typed word is probably a misspelling of:
+    /// one letter off (two for long words), same first letter. Common words aren't stretched ("music" stays "music").
+    static func nearMisses(_ word: String, in vocab: [String: Int]) -> [String] {
+        let w = BibIndex.fold(word)
+        guard w.count >= 5, !w.contains(" "), let first = w.first, (vocab[w] ?? 0) <= 2 else { return [] }
+        let most = w.count >= 9 ? 2 : 1
+        var out: [(String, Int)] = []
+        for (v, n) in vocab where v.first == first && abs(v.count - w.count) <= most && v != w && !v.hasPrefix(w) {
+            let d = editDistance(w, v)
+            if d <= most { out.append((v, n)) }
+        }
+        return out.sorted { $0.1 > $1.1 }.prefix(3).map { $0.0 }
+    }
+
+    /// The words in the details of everything in your .bib files, and in how many entries each is.
+    private static var vocabCache: (count: Int, words: [String: Int])?
+    static func detailWords(_ bib: BibIndex) -> [String: Int] {
+        if let c = vocabCache, c.count == bib.entries.count { return c.words }
+        var words: [String: Int] = [:]
+        for blob in bib.searchBlobs {
+            for w in Set(blob.split(separator: " ")) where w.count >= 3 { words[String(w), default: 0] += 1 }
+        }
+        vocabCache = (bib.entries.count, words)
+        return words
+    }
+
+    /// Search terms with near misses added: each plain word may also match a likely correct spelling
+    /// ("Blaser" also finds "Blasser"). `groups`: each term's spellings, folded, for matching a paper's details.
+    static func widen(parts: [String], terms: [String], vocab: [String: Int])
+        -> (parts: [String], terms: [String], groups: [[String]], also: [String]) {
+        var outParts: [String] = [], outTerms = terms, groups: [[String]] = [], also: [String] = []
+        for (p, t) in zip(parts, terms) {
+            let folded = BibIndex.fold(t)
+            if p.hasSuffix("*") {
+                let near = nearMisses(t, in: vocab)
+                if near.isEmpty { outParts.append(p) }
+                else {
+                    outParts.append("(" + ([p] + near.map { "\"\($0)\"*" }).joined(separator: " OR ") + ")")
+                    outTerms += near
+                    also += near
+                }
+                groups.append([folded] + near)
+            } else {
+                outParts.append(p)
+                groups.append([folded])
+            }
+        }
+        return (outParts, outTerms, groups, also)
+    }
+
+    /// Does a paper's details (title, authors, key, year, journal) hold every term (any of its spellings)?
+    static func detailsMatch(_ blob: String, _ groups: [[String]]) -> Bool {
+        !groups.isEmpty && groups.allSatisfy { g in g.contains { !$0.isEmpty && entryMatches(blob, [$0]) } }
+    }
+
+    /// Best matches first: papers whose details hold every term as typed, then with a near-miss spelling, then papers
+    /// with the typed words together on a page, then papers whose details hold some of them, then the rest, each in
+    /// the index's order (what was typed before near misses, best page first).
+    static func rank(_ hits: [Hit], groups: [[String]], together: Set<Int>, bib: BibIndex) -> [Hit] {
+        let typed = groups.map { Array($0.prefix(1)) }
+        let blobs = Dictionary(zip(bib.entries.map { $0.id }, bib.searchBlobs), uniquingKeysWith: { a, _ in a })
+        func tier(_ h: Hit) -> Int {
+            let blob = h.entry.flatMap { blobs[$0.id] } ?? BibIndex.fold(h.entry?.searchText ?? h.name)
+            if detailsMatch(blob, typed) { return 0 }
+            if detailsMatch(blob, groups) { return 1 }
+            if together.contains(h.id) { return 2 }
+            if groups.contains(where: { g in g.contains { !$0.isEmpty && entryMatches(blob, [$0]) } }) { return 3 }
+            return 4
+        }
+        var ranked: [(i: Int, t: Int, h: Hit)] = []
+        for (i, h) in hits.enumerated() { ranked.append((i: i, t: tier(h), h: h)) }
+        ranked.sort { a, b in
+            if a.t != b.t { return a.t < b.t }
+            return a.i < b.i
+        }
+        return ranked.map { $0.h }
+    }
+
+    /// The typed words, in order, as one phrase (quotes taken out), for "the words together": nil for one word.
+    static func togetherPhrase(_ q: String) -> String? {
+        let words = q.replacingOccurrences(of: "\"", with: " ")
+            .split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == ";" })
+            .map(String.init).filter { hasWordChars($0) && !$0.hasPrefix("#") }
+        guard words.count >= 2 else { return nil }
+        return "\"" + words.joined(separator: " ") + "\""
     }
 
     /// Every term must match: a phrase anywhere, a word at the start of a word.
@@ -4766,6 +4929,57 @@ enum BibWriter {
         return "@\(type){\(key),\n" + lines.joined(separator: ",\n") + "\n}\n"
     }
 
+    struct EditError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// Where an entry (found by its key) is in a .bib file's text: from its @ to its closing brace.
+    static func entryRange(key: String, in text: String) -> NSRange? {
+        let ns = text as NSString
+        guard let re = try? NSRegularExpression(pattern: "@[A-Za-z]+\\s*\\{\\s*" + NSRegularExpression.escapedPattern(for: key) + "\\s*,"),
+              let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        var j = m.range.location
+        while j < ns.length && ns.character(at: j) != 123 { j += 1 }    // the { after @type
+        var depth = 0
+        while j < ns.length {
+            let c = ns.character(at: j)
+            if c == 92 { j += 2; continue }                              // \{ and \} inside a value don't count
+            if c == 123 { depth += 1 }
+            if c == 125 { depth -= 1; if depth == 0 { return NSRange(location: m.range.location, length: j - m.range.location + 1) } }
+            j += 1
+        }
+        return nil
+    }
+
+    /// Replaces one entry in a .bib file with new text; the rest of the file stays exactly as it was.
+    static func replace(key: String, with entry: String, in url: URL) throws {
+        let text = try String(contentsOf: url, encoding: .utf8)
+        guard let r = entryRange(key: key, in: text) else { throw EditError(message: "@\(key) wasn't found in \(url.lastPathComponent).") }
+        let out = (text as NSString).replacingCharacters(in: r, with: entry.trimmingCharacters(in: .whitespacesAndNewlines))
+        // check before writing: still the same number of entries, and this one reads back
+        let before = BibParser.parse(text, inLibrary: true).count, after = BibParser.parse(out, inLibrary: true)
+        guard after.count == before, after.contains(where: { $0.key == key }) else {
+            throw EditError(message: "The new details for @\(key) didn't read back properly, so nothing was changed.")
+        }
+        try out.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// An entry's text with some fields changed: changed ones written as typed (escaped for LaTeX), the rest as they were.
+    static func edited(_ e: BibEntry, type: String, changes: [String: String]) -> String {
+        var values = e.raw
+        for (k, v) in changes {
+            let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard t != (e.fields[k] ?? "") else { continue }
+            values[k] = t.isEmpty ? nil : ((k == "url" || k == "doi") ? t : escape(t))
+        }
+        var keys = order.filter { values[$0] != nil }
+        keys += values.keys.filter { !order.contains($0) && $0 != "file" }.sorted()
+        if values["file"] != nil { keys.append("file") }
+        let lines = keys.compactMap { k in values[k].map { "  \(k) = {\($0)}" } }
+        return "@\(type){\(e.key),\n" + lines.joined(separator: ",\n") + "\n}"
+    }
+
     /// Appends an entry to the end of library.bib (creating it if needed).
     static func append(_ text: String, to url: URL) throws {
         let fm = FileManager.default
@@ -5026,6 +5240,19 @@ enum SelfTest {
             let blue = NoteTextView.blueRanges("x #tag and [[@smith2020a]] and #two").count
             print("SELFTEST note box: \(word) \(mail) \(blue) (expect @ghaz true 3)")
             print("SELFTEST links: \(Marginalia.linkKeys(in: "see [[@a2020b]] and [[@c2021d]], again [[@a2020b]]")) (expect [a2020b, c2021d])")
+        }
+        do {
+            let p = Library.parse("stores at the mall")
+            let widened = Library.widen(parts: Library.parse("Blaser").parts, terms: ["Blaser"], vocab: ["blasser": 1, "blaser": 1, "music": 200])
+            print("SELFTEST search little words: \(p.terms) | near: \(widened.parts) \(Library.nearMisses("music", in: ["musik": 1, "music": 200])) (expect [stores, mall] | (\"Blaser\"* OR \"blasser\"*) [])")
+            let bibText = "@book{a, title = {A}, year = {2000}}\n\n@phdthesis{blasser2015stores,\n  author = {Blaser, Peter},\n  title = {Stores at the Mall \\{x\\}},\n  year = {2015}\n}\n\n@misc{c, title = {C}}\n"
+            let e = BibParser.parse(bibText, inLibrary: true)[1]
+            let newText = BibWriter.edited(e, type: "mastersthesis", changes: ["author": "Blasser, Peter", "title": e.fields["title"] ?? ""])
+            let r = BibWriter.entryRange(key: "blasser2015stores", in: bibText)
+            let out = r.map { (bibText as NSString).replacingCharacters(in: $0, with: newText) } ?? "-"
+            let back = BibParser.parse(out, inLibrary: true)
+            let second = back.count > 1 ? "\(back[1].type) \(back[1].fields["author"] ?? "-")" : "-"
+            print("SELFTEST edit details: \(back.count) \(back.map { $0.key }) \(second) (expect 3 [a, blasser2015stores, c] mastersthesis Blasser, Peter)")
         }
         do {
             var t = Bookmarks.adding("smith2020a", note: "Smith (2020) A", to: "")
@@ -5622,9 +5849,120 @@ extension Library {
         }
     }
 
+    /// Saves corrected details (author, title, year…) of a paper in library.bib. The key never changes.
+    @discardableResult
+    func saveDetails(_ e: BibEntry, type: String, changes: [String: String]) -> Bool {
+        let text = BibWriter.edited(e, type: type, changes: changes)
+        do {
+            try BibWriter.replace(key: e.key, with: text, in: URL(fileURLWithPath: Paths.libraryBib))
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Couldn't save the details of @\(e.key)"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+            return false
+        }
+        reloadBib(force: true)
+        showFlash("Saved the details of @\(e.key)")
+        return true
+    }
+
     /// Opens a paper at a page (1-based; 0 = where it opens normally), as a pdfsearch:// link would.
     func openLinked(path: String, page: Int) {
         linkRequest = LinkRequest(path: path, page: page, n: (linkRequest?.n ?? 0) + 1)
+    }
+}
+
+/// Edit Details…: correct a paper's author, title, year and where it was published, in library.bib.
+struct EditDetailsView: View {
+    let entry: BibEntry
+    var done: () -> Void
+    @State private var type: String
+    @State private var values: [String: String]
+
+    static let types = ["article", "inproceedings", "book", "incollection", "phdthesis", "mastersthesis", "online", "misc"]
+    static func typeName(_ t: String) -> String {
+        switch t {
+        case "article": return "Journal article"
+        case "inproceedings": return "Conference paper"
+        case "book": return "Book"
+        case "incollection": return "Book chapter"
+        case "phdthesis": return "PhD thesis"
+        case "mastersthesis": return "Master's thesis"
+        case "online": return "Web page"
+        case "misc": return "Other"
+        default: return t
+        }
+    }
+    /// the field for where it was published, by type
+    private var container: (key: String, label: String) {
+        switch type {
+        case "article": return ("journal", "Journal")
+        case "inproceedings", "incollection": return ("booktitle", type == "inproceedings" ? "Proceedings" : "Book title")
+        case "phdthesis", "mastersthesis": return ("school", "University")
+        case "online": return ("organization", "Website")
+        default: return ("publisher", "Publisher")
+        }
+    }
+
+    init(entry: BibEntry, done: @escaping () -> Void) {
+        self.entry = entry
+        self.done = done
+        _type = State(initialValue: entry.type)
+        var v: [String: String] = [:]
+        for k in ["author", "editor", "title", "year", "journal", "booktitle", "school", "organization", "publisher", "doi", "url"] {
+            v[k] = entry.fields[k] ?? ""
+        }
+        _values = State(initialValue: v)
+    }
+
+    private func field(_ label: String, _ key: String, prompt: String = "") -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label).frame(width: 90, alignment: .trailing).foregroundStyle(.secondary)
+            TextField(prompt, text: Binding(get: { values[key] ?? "" }, set: { values[key] = $0 }))
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Edit Details").font(.title2.weight(.semibold))
+                Spacer()
+                Text("@" + entry.key).font(.callout.monospaced()).foregroundStyle(.secondary)
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Text("Kind").frame(width: 90, alignment: .trailing).foregroundStyle(.secondary)
+                Picker("", selection: $type) {
+                    ForEach(Self.types.contains(entry.type) ? Self.types : Self.types + [entry.type], id: \.self) {
+                        Text(Self.typeName($0)).tag($0)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                Spacer()
+            }
+            field("Authors", "author", prompt: "Last, First and Last, First")
+            if !(values["editor"] ?? "").isEmpty || entry.type == "book" { field("Editors", "editor", prompt: "Last, First and Last, First") }
+            field("Title", "title")
+            field("Year", "year")
+            field(container.label, container.key)
+            if container.key != "publisher" { field("Publisher", "publisher") }
+            field("DOI", "doi")
+            field("Web address", "url")
+            Text("Several people: Last, First and Last, First. The key stays the same, so links and citations keep working.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel") { done() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    if Library.shared.saveDetails(entry, type: type, changes: values) { done() }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
     }
 }
 
@@ -9734,6 +10072,8 @@ final class DB {
             LIMIT 5000
             """, ([query] as [Any?]) + f.args) else { return [] }
 
+        // a paper counts by its best page (bm25: lower is better), plus a little for each further matching page,
+        // so a long book with the words scattered through it doesn't outrank a paper about them
         struct Acc { var path: String; var score: Double; var pages: Int; var page: Int; var snippet: String }
         var acc: [Int: Acc] = [:]
         while st.step() {
@@ -9742,7 +10082,7 @@ final class DB {
             if let o = only, !o.contains(fid) { continue }
             let score = st.double(3)
             if var a = acc[fid] {
-                a.score += score
+                a.score = min(a.score, score)
                 if page > 0 { a.pages += 1 }
                 if a.page == 0 && page > 0 { a.page = page; a.snippet = st.text(2) }
                 acc[fid] = a
@@ -9757,10 +10097,24 @@ final class DB {
                 if o.contains(id) && acc[id] == nil { acc[id] = Acc(path: rows.text(1), score: 0, pages: 0, page: 0, snippet: "") }
             }
         }
-        return acc.sorted { $0.value.score < $1.value.score }.map { fid, a in
+        func rankScore(_ a: Acc) -> Double { a.score - 0.8 * log(1 + Double(a.pages)) }
+        return acc.sorted { rankScore($0.value) < rankScore($1.value) }.map { fid, a in
             let badge = a.pages == 0 ? "in name" : (a.pages == 1 ? "1 page" : "\(a.pages) pages")
             return Hit(id: fid, path: a.path, page: a.page, badge: badge, snippet: DB.highlight(a.snippet))
         }
+    }
+
+    /// The PDFs with a match for an FTS query anywhere in them (e.g. the typed words as one phrase).
+    func fileIDs(matching query: String, scope: String?) -> Set<Int> {
+        let f = scopeFilter(scope)
+        var out = Set<Int>()
+        guard let st = prepare("""
+            SELECT DISTINCT fts.rowid / \(PAGE_SLOTS)
+            FROM fts JOIN files ON files.id = fts.rowid / \(PAGE_SLOTS)
+            WHERE fts MATCH ?\(f.sql)
+            """, ([query] as [Any?]) + f.args) else { return out }
+        while st.step() { out.insert(st.int(0)) }
+        return out
     }
 
     /// A save of highlights/notes made in PDF Search.

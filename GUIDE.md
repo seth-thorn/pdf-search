@@ -10,6 +10,8 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 
 - **Type in the search box** (top left). Every PDF in your Papers folder is searched as you type. A PDF must contain **all your words**, anywhere in it (capitals don't matter): `accessible design`.
 - For an **exact phrase**, use quotes: `"accessible instrument design"`.
+- **Best match first:** papers whose title, authors or year match come first, then papers with your words side by side. Little words (the, at, of) are left out unless quoted. A name one letter off still finds the paper.
+- **Wrong author or title?** Right-click the paper ▸ **Edit Details…**.
 - **Results** show each paper's first page (a book shows its cover), title, author and year, its citation key (`@davanzo2020dimension`), and the matching text.
 - **Click a result** to open it. Your search words are marked in **orange**. The arrows at the top (**‹ 1 of 109 ›**, or ⌘G) jump from match to match.
 - **Search in** narrows the search: one folder, **My Notes** (only what you've written), **Recently Edited** (papers you've worked on) or **Recently Added**.
