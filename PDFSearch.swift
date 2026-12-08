@@ -19,6 +19,7 @@ import WebKit
 struct PDFSearchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var lib = Library.shared
+    @AppStorage("writingFont") private var writingFont = "serif"
 
     init() {
         // `PDFSearch --selftest` checks the bibliography code and exits (run by build.sh)
@@ -76,6 +77,20 @@ struct PDFSearchApp: App {
                 Button("Italic") { Writing.shared.editor?.toggleMarkup("*") }
                     .keyboardShortcut("i")
                     .disabled(lib.page != .writing)
+                Divider()
+                Button("Block Quote") { Writing.shared.editor?.toggleQuote() }
+                    .keyboardShortcut("'")
+                    .disabled(lib.page != .writing)
+                Button("Make Quotation Marks Curly") { Writing.shared.makeQuotesCurly() }
+                    .keyboardShortcut("'", modifiers: [.command, .option])
+                    .disabled(lib.page != .writing)
+                Divider()
+                Picker("Writing Font", selection: Binding(get: { writingFont }, set: { f in
+                    writingFont = f
+                    Writing.shared.fontChanged()
+                })) {
+                    ForEach(WritingStyle.fontChoices, id: \.tag) { c in Text(c.name).tag(c.tag) }
+                }
             }
             CommandGroup(before: .toolbar) {
                 Button("Reading") { lib.page = .reading }
@@ -888,7 +903,7 @@ struct ReadmeCard: View {
         ("Your notes stay with the PDF",
          "Highlights and notes are saved inside the PDF itself, so they go wherever the PDF goes."),
         ("Write",
-         "Click Writing at the top of the window (⌘2) for your notes and drafts: plain Markdown files in your Writing folder. Each draft has the paper on top and a parking lot for loose notes and ideas below it, each with its own word count; drag the bar between them to resize. Type @ and a few letters to cite a paper as [@key]; the Insert button on a highlight puts the quote and its citation where you last wrote, in the paper or the parking lot."),
+         "Click Writing at the top of the window (⌘2) for your notes and drafts: plain Markdown files in your Writing folder. Each draft has the paper on top and a parking lot for loose notes and ideas below it, each with its own word count; drag the bar between them to resize. Type @ and a few letters to cite a paper as [@key]; the Insert button on a highlight puts the quote and its citation where you last wrote, in the paper or the parking lot. Format ▸ Block Quote (⌘') sets a passage off as a quotation; lists and quotes carry on when you press Return; quotation marks turn curly as you type. Format ▸ Writing Font chooses the typeface."),
         ("Cite",
          "Copy Citation gives you [@key] for Pandoc and your writing, or \\cite{key} for LaTeX and Overleaf."),
     ]
@@ -5329,6 +5344,20 @@ enum SelfTest {
             let plain = WritingMarkup.split("no marker\n").paper == "no marker\n" && WritingMarkup.split("x\n<!--PARKING LOT-->\ny").lot == "y"
             let paperKeys = Writing.citations(halves.paper).counts
             let toUse = Writing.citations(halves.lot).order.filter { paperKeys[$0] == nil }
+            let qs = WritingMarkup.quotes("a\n> quoted line\n>x\n   > y\nno > here").map { "\($0.marker)" }.joined(separator: ",")
+            let q1 = WritingMarkup.toggleQuote("one\ntwo", selection: NSRange(location: 1, length: 0))
+            let q2 = WritingMarkup.toggleQuote("> one\ntwo", selection: NSRange(location: 3, length: 0))
+            let q3 = WritingMarkup.toggleQuote("\tPara text", selection: NSRange(location: 5, length: 0))
+            let conts = ["- item", "3. x", "> quoted", "- ", "plain"].map { l -> String in
+                switch WritingMarkup.continuation(l) {
+                case .none: return "none"
+                case .carryOn(let m): return m
+                case .end(let n): return "end\(n)"
+                }
+            }
+            let curl = WritingMarkup.curly("He said \"it's 'fine'\" (\"ok\")")
+            print("SELFTEST markdown: \(qs) \(q1.with)|\(q1.select.location) \(q2.with)|\(q2.select.location) \(q3.with)|\(q3.select.location) \(conts) \(curl) (expect 2,1,5 > one|3 one|1 > Para text|6 [\"- \", \"4. \", \"> \", \"end2\", \"none\"] He said “it’s ‘fine’” (“ok”))")
+            print("SELFTEST writing font: \(WritingStyle.fontChoice) → \(WritingStyle.font(size: 15).familyName ?? "-"), heading \(WritingStyle.headingFont(1).fontName) (expect serif → a New York family, not the system font, unless another font was chosen)")
             print("SELFTEST parking lot: \(WritingMarkup.wordCount(halves.paper)) \(WritingMarkup.wordCount(halves.lot)) \(rejoined) \(back.paper == "P1\n\nP2" && back.lot == "n1\n\nn2") \(plain) \(WritingMarkup.join(paper: "x", lot: "  \n")) \(toUse) (expect 3 4 true true true x [\"b2021\"])")
             print("SELFTEST writing: \(m.headings.count) \(links) \(WritingMarkup.wordCount(text)) \(cite) \(note) \(WritingMarkup.citation("k", in: "a @sm", at: 2)) \(WritingMarkup.fileName("On: Barad/Cut")) (expect 1 [smith2020a p97, jones2019b, lee2021c] 12 @smi [@k] [@k] On- Barad-Cut)")
         }
@@ -6229,6 +6258,7 @@ enum WritingMarkup {
         var brackets: [NSRange] = []    // [see @key, p. 4] as a whole
         var links: [Link] = []
         var emphasis: [Emphasis] = []
+        var quotes: [Quote] = []
     }
 
     // **bold** / __bold__ and *italic* / _italic_ (Pandoc): no space just inside the markers; _ not inside a word
@@ -6339,6 +6369,7 @@ enum WritingMarkup {
         }
         m.links.sort { $0.range.location < $1.range.location }
         m.emphasis = emphasis(text)
+        m.quotes = quotes(text)
         return m
     }
 
@@ -6393,6 +6424,108 @@ enum WritingMarkup {
     static func spaced(_ s: String, after previous: UInt16?) -> String {
         guard let p = previous else { return s }
         return (p == 32 || p == 9 || p == 10 || p == 13) ? s : " " + s
+    }
+
+    // MARK: block quotes, lists, curly quotes
+
+    /// A block quote line: "> text" (up to 3 spaces before the >). `marker` is the length of "> ".
+    struct Quote: Equatable {
+        let range: NSRange      // the whole line, without its line end
+        let marker: Int
+    }
+    private static let quoteLine = try! NSRegularExpression(pattern: "^ {0,3}>[ \\t]?.*$", options: [.anchorsMatchLines])
+
+    /// The block quote lines in a piece of text.
+    static func quotes(_ text: String) -> [Quote] {
+        let ns = text as NSString
+        return quoteLine.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { m -> Quote in
+            var k = 0
+            while k < m.range.length && ns.character(at: m.range.location + k) == 32 { k += 1 }
+            k += 1                                                          // the >
+            if k < m.range.length, [32, 9].contains(ns.character(at: m.range.location + k)) { k += 1 }
+            return Quote(range: m.range, marker: k)
+        }
+    }
+
+    /// ⌘': the lines the selection touches become a block quote ("> " in front of each line with text),
+    /// or, if they all are one already, plain paragraphs again. What to replace, with what, and the new selection.
+    static func toggleQuote(_ text: String, selection: NSRange) -> (range: NSRange, with: String, select: NSRange) {
+        let ns = text as NSString
+        var block = ns.lineRange(for: selection)
+        // the last line end stays as it is
+        while block.length > 0, [10, 13].contains(ns.character(at: NSMaxRange(block) - 1)) { block.length -= 1 }
+        let lines = ns.substring(with: block).components(separatedBy: "\n")
+        let filled = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let quoted = !filled.isEmpty && filled.allSatisfy { !quotes($0).isEmpty }
+        var firstShift = 0
+        let changed = lines.enumerated().map { (i, line) -> String in
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { return line }
+            if quoted {
+                let m = quotes(line).first?.marker ?? 0
+                if i == 0 { firstShift = -m }
+                return String(line.dropFirst(m))
+            }
+            if !quotes(line).isEmpty { return line }      // already quoted (a mix was selected)
+            // a paragraph's first-line tab goes: a quote isn't indented that way
+            var body = Substring(line)
+            while let c = body.first, c == "\t" { body = body.dropFirst() }
+            if i == 0 { firstShift = 2 - (line.count - body.count) }
+            return "> " + String(body)
+        }.joined(separator: "\n")
+        let delta = (changed as NSString).length - block.length
+        let select: NSRange
+        if selection.length == 0 {
+            select = NSRange(location: max(block.location, selection.location + firstShift), length: 0)
+        } else {
+            select = NSRange(location: block.location, length: block.length + delta)
+        }
+        return (block, changed, select)
+    }
+
+    /// What Return does at the end of `line` (the line up to the cursor): carry on a list or a quote, end it
+    /// (the line is only its marker: take the marker away), or nothing special.
+    enum Continuation: Equatable { case none, carryOn(String), end(Int) }
+    private static let listItem = try! NSRegularExpression(pattern: "^([ \\t]*)(?:([-*+])|(\\d{1,9})([.)]))([ \\t]+)")
+    private static let quoteStart = try! NSRegularExpression(pattern: "^ {0,3}>[ \\t]?")
+
+    static func continuation(_ line: String) -> Continuation {
+        let ns = line as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var marker: String?
+        var markerLength = 0
+        if let m = listItem.firstMatch(in: line, range: full) {
+            markerLength = m.range.length
+            let indent = ns.substring(with: m.range(at: 1)), space = ns.substring(with: m.range(at: 5))
+            if m.range(at: 2).location != NSNotFound {
+                marker = indent + ns.substring(with: m.range(at: 2)) + space
+            } else if let n = Int(ns.substring(with: m.range(at: 3))) {
+                marker = indent + "\(n + 1)" + ns.substring(with: m.range(at: 4)) + space
+            }
+        } else if let m = quoteStart.firstMatch(in: line, range: full) {
+            markerLength = m.range.length
+            marker = "> "
+        }
+        guard let next = marker else { return .none }
+        if ns.substring(from: markerLength).trimmingCharacters(in: .whitespaces).isEmpty { return .end(ns.length) }
+        return .carryOn(next)
+    }
+
+    /// Straight quotation marks and apostrophes made curly: “ ” ‘ ’ (an opening one at the start, after a space or
+    /// an opening bracket or dash; a closing one, or an apostrophe, everywhere else). Same length as the text.
+    static func curly(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.utf8.count)
+        var prev: Character?
+        for c in text {
+            var d = c
+            if c == "\"" || c == "'" {
+                let opening = prev.map { $0.isWhitespace || "([{<—–/“‘".contains($0) } ?? true
+                d = c == "\"" ? (opening ? "“" : "”") : (opening ? "‘" : "’")
+            }
+            out.append(d)
+            prev = d
+        }
+        return out
     }
 
     // MARK: the parking lot: loose notes and ideas, kept in the paper's own file below the paper
@@ -6949,6 +7082,21 @@ final class Writing: ObservableObject {
         return pane
     }
 
+    /// Format ▸ Writing Font: shows both halves again in the new typeface (where they were).
+    func fontChanged() {
+        paperEditor?.font = WritingStyle.body
+        lotEditor?.font = WritingStyle.body
+        shownPaths = [:]
+        objectWillChange.send()
+    }
+
+    /// Format ▸ Make Quotation Marks Curly: in the selection, or the whole half being written in.
+    func makeQuotesCurly() {
+        guard let tv = editor else { return }
+        let n = tv.makeQuotesCurly()
+        status = n == 0 ? "No straight quotation marks to change" : n == 1 ? "Made 1 quotation mark curly" : "Made \(n) quotation marks curly"
+    }
+
     /// ⌘F in Writing: the editor's own find bar.
     func showFind() {
         guard let tv = editor else { return }
@@ -6963,7 +7111,34 @@ final class Writing: ObservableObject {
 /// (a citation whose key isn't in library.bib in orange).
 enum WritingStyle {
     static let size: CGFloat = 15
-    static var body: NSFont { .systemFont(ofSize: size) }
+    /// the typeface for writing (Format ▸ Writing Font): "serif" (New York, the default: its quotation marks
+    /// are properly curved), "system" (San Francisco), or a font family's name
+    static var fontChoice: String { UserDefaults.standard.string(forKey: "writingFont") ?? "serif" }
+    static let fontChoices: [(tag: String, name: String)] = [
+        ("serif", "New York"), ("system", "San Francisco (System)"), ("Charter", "Charter"),
+        ("Georgia", "Georgia"), ("Iowan Old Style", "Iowan Old Style"), ("Palatino", "Palatino"),
+    ]
+    private static var fonts: [String: NSFont] = [:]
+
+    /// The writing typeface at a size, regular or semibold (headings). Falls back to the system font.
+    static func font(size: CGFloat, bold: Bool = false) -> NSFont {
+        let choice = fontChoice
+        let key = "\(choice)|\(size)|\(bold)"
+        if let f = fonts[key] { return f }
+        let system = NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)
+        var f = system
+        switch choice {
+        case "system":
+            break
+        case "serif":
+            if let d = system.fontDescriptor.withDesign(.serif), let serif = NSFont(descriptor: d, size: size) { f = serif }
+        default:
+            if let named = NSFontManager.shared.font(withFamily: choice, traits: bold ? .boldFontMask : [], weight: 5, size: size) { f = named }
+        }
+        fonts[key] = f
+        return f
+    }
+    static var body: NSFont { font(size: size) }
     static let paragraph: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
         p.lineHeightMultiple = 1.3
@@ -6975,10 +7150,22 @@ enum WritingStyle {
     }
     /// where a ⌘-click goes: a `WritingMarkup.Target`, encoded
     static let link = NSAttributedString.Key("PDFSearchWritingLink")
+    /// on block quote lines: `WritingTextView` draws a bar beside them
+    static let quote = NSAttributedString.Key("PDFSearchWritingQuote")
+    /// how far a block quote is set in
+    static let quoteIndent: CGFloat = 30
+
+    /// A block quote's lines: set in, and wrapped lines lined up with the text after "> ".
+    static func quoteParagraph(marker: String) -> NSParagraphStyle {
+        let p = (paragraph.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+        p.firstLineHeadIndent = quoteIndent
+        p.headIndent = quoteIndent + ceil((marker as NSString).size(withAttributes: [.font: body]).width)
+        return p
+    }
 
     static func headingFont(_ level: Int) -> NSFont {
         let sizes: [CGFloat] = [24, 20, 17]
-        return .systemFont(ofSize: level <= sizes.count ? sizes[level - 1] : size, weight: .semibold)
+        return font(size: level <= sizes.count ? sizes[level - 1] : size, bold: true)
     }
 
     static func apply(to s: NSTextStorage, in range: NSRange) {
@@ -6989,6 +7176,15 @@ enum WritingStyle {
         s.setAttributes(base, range: r)
         func at(_ x: NSRange) -> NSRange { NSRange(location: x.location + r.location, length: x.length) }
         let m = WritingMarkup.markup(text)
+        for q in m.quotes {
+            let qr = at(q.range)
+            let marker = (text as NSString).substring(with: NSRange(location: q.range.location, length: q.marker))
+            // the paragraph style goes on the line end too (it belongs to the paragraph)
+            let para = NSRange(location: qr.location, length: min(qr.length + 1, NSMaxRange(r) - qr.location))
+            s.addAttribute(.paragraphStyle, value: quoteParagraph(marker: marker), range: para)
+            s.addAttribute(quote, value: 1, range: qr)
+            s.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: NSRange(location: qr.location, length: q.marker))
+        }
         for h in m.headings {
             s.addAttribute(.font, value: headingFont(h.level), range: at(h.range))
             s.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor,
@@ -7048,6 +7244,77 @@ final class WritingTextView: NoteNSTextView {
         return nil
     }
 
+    /// A grey bar beside each block quote line (lines carrying `WritingStyle.quote`).
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let lm = layoutManager, let tc = textContainer, let ts = textStorage, ts.length > 0 else { return }
+        let origin = textContainerOrigin
+        let glyphs = lm.glyphRange(forBoundingRect: rect.offsetBy(dx: -origin.x, dy: -origin.y), in: tc)
+        let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        guard chars.length > 0 else { return }
+        NSColor.quaternaryLabelColor.setFill()
+        ts.enumerateAttribute(WritingStyle.quote, in: chars, options: []) { value, range, _ in
+            guard value != nil else { return }
+            let g = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            var box = NSRect.null
+            lm.enumerateLineFragments(forGlyphRange: g) { line, _, _, _, _ in box = box.union(line) }
+            guard !box.isNull else { return }
+            let bar = NSRect(x: origin.x + WritingStyle.quoteIndent - 14, y: origin.y + box.minY + 1, width: 3, height: max(1, box.height - 2))
+            NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+        }
+    }
+
+    /// Return in a list item or a block quote carries it on ("- ", "2. ", "> "); Return on an empty one ends it.
+    override func insertNewline(_ sender: Any?) {
+        let sel = selectedRange()
+        let ns = string as NSString
+        guard sel.length == 0, !hasMarkedText() else { super.insertNewline(sender); return }
+        let line = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+        let head = ns.substring(with: NSRange(location: line.location, length: sel.location - line.location))
+        switch WritingMarkup.continuation(head) {
+        case .none:
+            super.insertNewline(sender)
+        case .carryOn(let marker):
+            insertText("\n" + marker, replacementRange: sel)
+        case .end(let n):
+            // only when nothing follows on the line: then the empty item or quote line goes
+            var rest = ns.substring(with: NSRange(location: sel.location, length: NSMaxRange(line) - sel.location))
+            while let c = rest.last, c.isNewline { rest.removeLast() }
+            if rest.trimmingCharacters(in: .whitespaces).isEmpty {
+                insertText("", replacementRange: NSRange(location: line.location, length: n))
+            } else {
+                super.insertNewline(sender)
+            }
+        }
+    }
+
+    /// ⌘': makes the paragraphs the selection touches a block quote, or plain again; can be undone.
+    func toggleQuote() {
+        let t = WritingMarkup.toggleQuote(string, selection: selectedRange())
+        if shouldChangeText(in: t.range, replacementString: t.with) {
+            replaceCharacters(in: t.range, with: t.with)
+            didChangeText()
+            setSelectedRange(t.select)
+        }
+    }
+
+    /// Makes the straight quotation marks and apostrophes curly: in the selection, or everywhere with nothing
+    /// selected. Can be undone. How many were changed.
+    @discardableResult
+    func makeQuotesCurly() -> Int {
+        let ns = string as NSString
+        let sel = selectedRange()
+        let r = sel.length > 0 ? sel : NSRange(location: 0, length: ns.length)
+        let old = ns.substring(with: r)
+        let new = (WritingMarkup.curly(string) as NSString).substring(with: r)
+        let n = zip(old.utf16, new.utf16).filter { $0 != $1 }.count
+        guard n > 0, shouldChangeText(in: r, replacementString: new) else { return 0 }
+        replaceCharacters(in: r, with: new)
+        didChangeText()
+        setSelectedRange(sel)
+        return n
+    }
+
     /// ⌘I (marker "*") and ⌘B ("**"): wrap the selection, or unwrap it; can be undone.
     func toggleMarkup(_ marker: String) {
         let t = WritingMarkup.toggle(string, selection: selectedRange(), marker: marker)
@@ -7103,6 +7370,7 @@ struct WritingEditor: NSViewRepresentable {
         tv.drawsBackground = true
         tv.backgroundColor = .textBackgroundColor
         tv.isContinuousSpellCheckingEnabled = true
+        tv.isAutomaticQuoteSubstitutionEnabled = true     // “curly” quotes as you type
         tv.usesFindBar = true
         tv.isIncrementalSearchingEnabled = true
         tv.font = WritingStyle.body
@@ -7715,6 +7983,7 @@ struct NoteTextView: NSViewRepresentable {
         tv.isRichText = false
         tv.importsGraphics = false
         tv.allowsUndo = true
+        tv.isAutomaticQuoteSubstitutionEnabled = true     // “curly” quotes as you type
         tv.drawsBackground = false
         tv.font = font
         tv.textColor = .textColor
