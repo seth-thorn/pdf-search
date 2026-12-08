@@ -936,12 +936,14 @@ struct ReadmeCard: View {
 
 /// A #tag under a note: click to see every note with that tag (in My Notes).
 /// Asks for the number printed on each page that couldn't be read, showing the page. Skipped pages keep "?".
+/// A page can also be turned, called the cover, or taken out of the book.
 struct PageNumberSheet: View {
     let batch: PageQuestions
-    let done: ([(question: PageQuestion, label: String)]) -> Void
+    let done: ([PageAnswer]) -> Void
     @State private var at = 0
     @State private var typed = ""
-    @State private var answers: [(question: PageQuestion, label: String)] = []
+    @State private var turn = 0             // degrees clockwise, for the page on show
+    @State private var answers: [PageAnswer] = []
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -952,13 +954,24 @@ struct PageNumberSheet: View {
                 .font(.caption).foregroundStyle(.secondary)
             Group {
                 if let img = q.picture {
-                    Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
+                    Image(nsImage: BookPhotos.turned(img, by: turn)).resizable().aspectRatio(contentMode: .fit)
                 } else {
                     Text("No picture of this page").foregroundStyle(.secondary)
                 }
             }
-            .frame(width: 380, height: 500)
+            .frame(width: 420, height: 460)
             .background(Color.secondary.opacity(0.08))
+            HStack(spacing: 8) {
+                Button { turn = (turn + 270) % 360 } label: { Label("Turn Left", systemImage: "rotate.left") }
+                    .help("Turn this page a quarter turn to the left")
+                Button { turn = (turn + 90) % 360 } label: { Label("Turn Right", systemImage: "rotate.right") }
+                    .help("Turn this page a quarter turn to the right")
+                Spacer()
+                Button("This Is the Cover") { answer(label: BookPages.cover) }
+                    .help("It's the book's cover: no page number, and it goes first")
+                Button("Remove This Page") { answer(remove: true) }
+                    .help("Take this page out of the book's PDF. The photo stays in Book Photos ▸ Done.")
+            }
             HStack {
                 TextField("42, or xiv", text: $typed)
                     .textFieldStyle(.roundedBorder)
@@ -966,9 +979,11 @@ struct PageNumberSheet: View {
                     .focused($focused)
                     .onSubmit { answer() }
                 Spacer()
-                Button("Ask Me Later") { done(answers) }
+                Button("Cancel") { done(answers) }
                     .keyboardShortcut(.cancelAction)
+                    .help("Stop asking. Pages you already answered keep their answers; the rest stay p. ? (File ▸ Number Pages Without Numbers… asks again)")
                 Button("Skip") { typed = ""; answer() }
+                    .help(turn == 0 ? "Leave this page without a number for now" : "Keep the turn, leave the page without a number for now")
                 Button("Set") { answer() }
                     .buttonStyle(.borderedProminent)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -980,12 +995,24 @@ struct PageNumberSheet: View {
         .onAppear { focused = true }
     }
 
-    private func answer() {
-        let label = typed.trimmingCharacters(in: .whitespaces).lowercased()
-        if !label.isEmpty { answers.append((question: batch.questions[at], label: label)) }
+    /// Keeps the answer for the page on show (a number, the cover, a turn, or taking it out), then shows the next.
+    private func answer(label given: String? = nil, remove: Bool = false) {
+        let label = given ?? typed.trimmingCharacters(in: .whitespaces).lowercased()
+        if !label.isEmpty || turn != 0 || remove {
+            answers.append(PageAnswer(question: batch.questions[at], label: remove ? "" : label, turn: turn, remove: remove))
+        }
         typed = ""
+        turn = 0
         if at + 1 < batch.questions.count { at += 1; focused = true } else { done(answers) }
     }
+}
+
+/// What you said about a page in the page-number window.
+struct PageAnswer {
+    let question: PageQuestion
+    let label: String       // the printed number, "cover", or "" (no number yet)
+    var turn = 0            // degrees clockwise to turn the page
+    var remove = false      // take it out of the book
 }
 
 struct TagChip: View {
@@ -5357,6 +5384,11 @@ enum SelfTest {
             }
             let curl = WritingMarkup.curly("He said \"it's 'fine'\" (\"ok\")")
             print("SELFTEST markdown: \(qs) \(q1.with)|\(q1.select.location) \(q2.with)|\(q2.select.location) \(q3.with)|\(q3.select.location) \(conts) \(curl) (expect 2,1,5 > one|3 one|1 > Para text|6 [\"- \", \"4. \", \"> \", \"end2\", \"none\"] He said “it’s ‘fine’” (“ok”))")
+            let refusal = Data(#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.utf8)
+            let tall = NSImage(size: NSSize(width: 20, height: 40))
+            tall.lockFocus(); NSColor.red.setFill(); NSRect(x: 0, y: 0, width: 20, height: 40).fill(); tall.unlockFocus()
+            let side = BookPhotos.turned(tall, by: 90)
+            print("SELFTEST photo fixes: \(ClaudeReader.explain(401, refusal).contains("didn't accept the API key (401: “invalid x-api-key”)")) \(Int(side.size.width))x\(Int(side.size.height)) \(BookPhotos.littlePrint) (expect true 40x20 300)")
             print("SELFTEST writing font: \(WritingStyle.fontChoice) → \(WritingStyle.font(size: 15).familyName ?? "-"), heading \(WritingStyle.headingFont(1).fontName) (expect serif → a New York family, not the system font, unless another font was chosen)")
             print("SELFTEST parking lot: \(WritingMarkup.wordCount(halves.paper)) \(WritingMarkup.wordCount(halves.lot)) \(rejoined) \(back.paper == "P1\n\nP2" && back.lot == "n1\n\nn2") \(plain) \(WritingMarkup.join(paper: "x", lot: "  \n")) \(toUse) (expect 3 4 true true true x [\"b2021\"])")
             print("SELFTEST writing: \(m.headings.count) \(links) \(WritingMarkup.wordCount(text)) \(cite) \(note) \(WritingMarkup.citation("k", in: "a @sm", at: 2)) \(WritingMarkup.fileName("On: Barad/Cut")) (expect 1 [smith2020a p97, jones2019b, lee2021c] 12 @smi [@k] [@k] On- Barad-Cut)")
@@ -10533,7 +10565,7 @@ enum ClaudeReader {
                     problem = "the service was busy (\(answer.statusCode))"
                     wait = max((attempt + 1) * 8, Int(answer.value(forHTTPHeaderField: "retry-after") ?? "") ?? 0)
                 } else {
-                    problem = "the service said no (\(answer.statusCode))"
+                    problem = ClaudeReader.explain(answer.statusCode, got.0)
                     return nil
                 }
             } else {
@@ -10545,6 +10577,19 @@ enum ClaudeReader {
     }
     /// Why the last page failed, for the message when a batch ends.
     static var problem = ""
+
+    /// What a refusal means, in words, with Anthropic's own message.
+    static func explain(_ status: Int, _ body: Data) -> String {
+        let said = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])
+            .flatMap { $0["error"] as? [String: Any] }.flatMap { $0["message"] as? String } ?? ""
+        let quoted = said.isEmpty ? "" : ": “\(said)”"
+        switch status {
+        case 401: return "Anthropic didn't accept the API key in Settings (401\(quoted)). Make a new key at console.anthropic.com ▸ API Keys and paste it into PDF Search ▸ Settings"
+        case 403: return "the API key isn't allowed to do this (403\(quoted))"
+        case 400 where said.lowercased().contains("credit"): return "the API account is out of credit (400\(quoted)). Add credit at console.anthropic.com ▸ Billing"
+        default: return "the service said no (\(status)\(quoted))"
+        }
+    }
 }
 
 /// Everything that touches Apple's image and text recognition. All of it runs on this Mac.
@@ -10742,6 +10787,10 @@ enum BookPhotos {
     /// orientation can't be trusted, so a small copy is read all four ways round.
     private static func upright(_ image: CIImage) -> (CIImage, [OCRLine]) {
         let small = smallCopy(image)
+        // little print (a cover, a picture): the ink and reading tests are fooled by pictures and by a short title,
+        // so the way the phone saved it stands. Vision reads sideways print too, so a page of text on its side
+        // still has plenty here and goes on to be turned.
+        if characters(recognise(small)) < BookPhotos.littlePrint { return (image, recognise(image)) }
         // Vision reads sideways print almost as well as upright print, so the ink decides first
         if let quarter = BookPages.turnFromInk(inkReadings(small)) {
             let turned = zeroed(image.oriented(quarters[quarter]))
@@ -10754,6 +10803,8 @@ enum BookPhotos {
     }
 
     private static let quarters: [CGImagePropertyOrientation] = [.up, .right, .down, .left]
+    /// fewer characters than this read off a photo: a cover or a picture, not a page of print
+    static let littlePrint = 300
 
     private static func smallCopy(_ image: CIImage) -> CIImage {
         let scale = min(1, 1400 / max(image.extent.width, image.extent.height, 1))
@@ -10905,13 +10956,14 @@ enum BookPhotos {
     /// Gives photo pages the numbers you typed and moves each to its place in the book. A page is found where it
     /// was when you were asked, or by its words if pages have gone in since, and only while it still has no number.
     /// Returns where the first of them is afterwards, or nil if the PDF couldn't be opened or saved.
-    static func number(_ wanted: [(index: Int, text: String, label: String)], in url: URL) -> Int? {
+    static func number(_ wanted: [(index: Int, text: String, label: String, turn: Int, remove: Bool)], in url: URL) -> Int? {
         guard let doc = PDFDocument(url: url), !doc.isLocked else { return nil }
         // the pages themselves, before anything moves
         var waiting = (0..<doc.pageCount).compactMap { doc.page(at: $0) }.filter {
             PageLabels.isPhotoPage($0) && PageLabels.marked($0) == BookPages.noNumber
         }
         var pages: [(page: PDFPage, label: String)] = []
+        var gone: [PDFPage] = []
         for w in wanted {
             func fits(_ p: PDFPage) -> Bool { waiting.contains(where: { $0 === p }) && (p.string ?? "") == w.text }
             var found: PDFPage?
@@ -10919,12 +10971,23 @@ enum BookPhotos {
             if found == nil { found = waiting.first(where: fits) }
             guard let page = found else { continue }
             waiting.removeAll { $0 === page }
+            if w.remove { gone.append(page); continue }
+            if w.turn % 360 != 0 { page.rotation = ((page.rotation + w.turn) % 360 + 360) % 360 }
             pages.append((page: page, label: w.label))
         }
-        guard !pages.isEmpty else { return nil }
-        for p in pages { PageLabels.set(p.label, on: p.page, photo: true) }
+        guard !pages.isEmpty || !gone.isEmpty else { return nil }
+        // a page taken out: "About this paper" moves on first if it was on that page
+        for page in gone {
+            let at = doc.index(for: page)
+            guard at != NSNotFound, doc.pageCount > 1 else { continue }
+            if at == 0, let next = doc.page(at: 1) {
+                for a in page.annotations where Marginalia.isSummary(a) { page.removeAnnotation(a); next.addAnnotation(a) }
+            }
+            doc.removePage(at: at)
+        }
+        for p in pages where !p.label.isEmpty { PageLabels.set(p.label, on: p.page, photo: true) }
         for p in pages {
-            guard let rank = BookPages.rank(p.label) else { continue }
+            guard !p.label.isEmpty, let rank = BookPages.rank(p.label) else { continue }
             let at = doc.index(for: p.page)
             guard at != NSNotFound else { continue }
             doc.removePage(at: at)
@@ -10938,6 +11001,16 @@ enum BookPhotos {
         guard doc.write(to: tmp) else { try? fm.removeItem(at: tmp); return nil }
         do { _ = try fm.replaceItemAt(url, withItemAt: tmp) } catch { try? fm.removeItem(at: tmp); return nil }
         return first
+    }
+
+    /// A picture turned clockwise by a number of degrees (90, 180, 270), to show a page as it will be turned.
+    static func turned(_ image: NSImage, by degrees: Int) -> NSImage {
+        let d = ((degrees % 360) + 360) % 360
+        guard d != 0, let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return image }
+        let way: CGImagePropertyOrientation = d == 90 ? .right : d == 180 ? .down : .left
+        let ci = zeroed(CIImage(cgImage: cg).oriented(way))
+        guard let out = context.createCGImage(ci, from: ci.extent) else { return image }
+        return NSImage(cgImage: out, size: NSSize(width: ci.extent.width, height: ci.extent.height))
     }
 
     /// Small pictures of a PDF's pages, with their words, for asking about them.
@@ -11261,7 +11334,7 @@ extension Library {
     }
 
     /// Saves the numbers you gave, moves those pages to their places, and opens the book at the first of them.
-    func numberPages(_ answers: [(question: PageQuestion, label: String)]) {
+    func numberPages(_ answers: [PageAnswer]) {
         let byBook = Dictionary(grouping: answers, by: { $0.question.path })
         guard !byBook.isEmpty else { return }
         let before = photoTask
@@ -11271,7 +11344,7 @@ extension Library {
                 // this PDF may be open: save it and close it, so nothing can write the old copy back over the new one
                 if Viewer.current?.path == path { Viewer.current?.close() } else { Viewer.current?.flushSave() }
                 let url = URL(fileURLWithPath: path)
-                let wanted = list.map { (index: $0.question.index, text: $0.question.text, label: $0.label) }
+                let wanted = list.map { (index: $0.question.index, text: $0.question.text, label: $0.label, turn: $0.turn, remove: $0.remove) }
                 guard let first = await Task.detached(priority: .userInitiated, operation: { BookPhotos.number(wanted, in: url) }).value else {
                     showFlash("Couldn't save the page numbers to \(url.lastPathComponent).", seconds: 10)
                     continue
@@ -11281,7 +11354,14 @@ extension Library {
                     afterSave(path: path, notes: Marginalia.collect(doc), summary: Marginalia.summary(doc))
                 }
                 openPage(path, first)
-                showFlash("Page number\(list.count == 1 ? "" : "s") saved.", seconds: 4)
+                let removed = list.filter { $0.remove }.count, numbered = list.filter { !$0.remove && !$0.label.isEmpty }.count
+                let turned = list.filter { !$0.remove && $0.turn != 0 }.count
+                var said: [String] = []
+                if numbered > 0 { said.append(numbered == 1 ? "Page number saved" : "\(numbered) page numbers saved") }
+                if turned > 0 { said.append(turned == 1 ? "1 page turned" : "\(turned) pages turned") }
+                if removed > 0 { said.append(removed == 1 ? "1 page taken out (its photo is still in Book Photos ▸ Done)" : "\(removed) pages taken out (their photos are still in Book Photos ▸ Done)") }
+                let sentence = said.isEmpty ? "Nothing changed." : said.joined(separator: "; ") + "."
+                showFlash(sentence, seconds: 6)
             }
         }
     }
