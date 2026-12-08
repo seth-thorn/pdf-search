@@ -880,7 +880,7 @@ struct ReadmeCard: View {
         ("Find",
          "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), Recently Edited (papers you’ve worked on), or the papers your draft cites."),
         ("Your references",
-         "In Writing, the References column lists every paper your draft cites with [@key], most cited first; click one to open it. Search in ▸ Cited in your draft searches just those papers (⇧⌘B). Papers you mean to use can go under a “To Use” heading at the end of the draft."),
+         "In Writing, the References column lists every paper your draft cites with [@key], most cited first; click one to open it. Search in ▸ Cited in your draft searches just those papers (⇧⌘B). Papers cited only in the draft’s parking lot are listed under To Use."),
         ("Read",
          "Click a result. Your search words are marked in orange; ⌘G jumps to the next one."),
         ("Highlight",
@@ -888,7 +888,7 @@ struct ReadmeCard: View {
         ("Your notes stay with the PDF",
          "Highlights and notes are saved inside the PDF itself, so they go wherever the PDF goes."),
         ("Write",
-         "Click Writing at the top of the window (⌘2) for your notes and drafts: plain Markdown files in your Writing folder. Type @ and a few letters to cite a paper as [@key]; the Insert button on a highlight puts the quote and its citation in your draft."),
+         "Click Writing at the top of the window (⌘2) for your notes and drafts: plain Markdown files in your Writing folder. Each draft has the paper on top and a parking lot for loose notes and ideas below it, each with its own word count; drag the bar between them to resize. Type @ and a few letters to cite a paper as [@key]; the Insert button on a highlight puts the quote and its citation where you last wrote, in the paper or the parking lot."),
         ("Cite",
          "Copy Citation gives you [@key] for Pandoc and your writing, or \\cite{key} for LaTeX and Overleaf."),
     ]
@@ -3944,12 +3944,13 @@ final class Library: ObservableObject {
     func insertQuote(_ quote: String, pageLabel: String, entry: BibEntry? = nil, path: String?) {
         let oneLine = quote.components(separatedBy: .newlines).filter { !$0.isEmpty }.joined(separator: " ")
         let q = quoteWithCitation(oneLine, pageLabel: pageLabel, entry: entry, path: path)
-        guard let title = DraftTarget.shared.title, Writing.shared.insert(q.text) else {
+        guard let title = DraftTarget.shared.title, let pane = Writing.shared.insert(q.text) else {
             showFlash("Open a note in Writing first (⌘2)")
             return
         }
-        showFlash(q.entry == nil ? "Added the quote to “\(title)” (this paper has no citation details yet)"
-                                 : "Added the quote with [@\(q.entry!.key)] to “\(title)”")
+        let into = pane == .lot ? "the parking lot of “\(title)”" : "“\(title)”"
+        showFlash(q.entry == nil ? "Added the quote to \(into) (this paper has no citation details yet)"
+                                 : "Added the quote with [@\(q.entry!.key)] to \(into)")
     }
 
     func remove(_ ids: [Int]) {
@@ -5320,6 +5321,15 @@ enum SelfTest {
             for l in WritingMarkup.markup(refText).links { if case .paper(let k, _) = l.target { refCounts[k, default: 0] += 1 } }
             print("SELFTEST writing references: \(refCounts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.map { "\($0.key) \($0.value)" }) (expect [b2020x 3, a2019y 2, c2021z 1])")
             print("SELFTEST writing format: \(em) \(on.with) \(off.range.location),\(off.range.length) \(off.with) (expect 121 *word* 4,6 word)")
+            let marker = WritingMarkup.parkingMarker
+            let both = "Intro text [@a2020].\n\n\n" + marker + "\n\n- idea [@b2021] and [@a2020]\n"
+            let halves = WritingMarkup.split(both)
+            let rejoined = WritingMarkup.join(paper: halves.paper, lot: halves.lot) == "Intro text [@a2020].\n\n" + marker + "\n\n- idea [@b2021] and [@a2020]\n"
+            let back = WritingMarkup.split(WritingMarkup.join(paper: "P1\n\nP2", lot: "n1\n\nn2"))
+            let plain = WritingMarkup.split("no marker\n").paper == "no marker\n" && WritingMarkup.split("x\n<!--PARKING LOT-->\ny").lot == "y"
+            let paperKeys = Writing.citations(halves.paper).counts
+            let toUse = Writing.citations(halves.lot).order.filter { paperKeys[$0] == nil }
+            print("SELFTEST parking lot: \(WritingMarkup.wordCount(halves.paper)) \(WritingMarkup.wordCount(halves.lot)) \(rejoined) \(back.paper == "P1\n\nP2" && back.lot == "n1\n\nn2") \(plain) \(WritingMarkup.join(paper: "x", lot: "  \n")) \(toUse) (expect 3 4 true true true x [\"b2021\"])")
             print("SELFTEST writing: \(m.headings.count) \(links) \(WritingMarkup.wordCount(text)) \(cite) \(note) \(WritingMarkup.citation("k", in: "a @sm", at: 2)) \(WritingMarkup.fileName("On: Barad/Cut")) (expect 1 [smith2020a p97, jones2019b, lee2021c] 12 @smi [@k] [@k] On- Barad-Cut)")
         }
         do {
@@ -6095,7 +6105,7 @@ struct NoteCard: View {
                         Label("Insert", systemImage: "text.insert")
                     }
                     .buttonStyle(.borderless)
-                    .help("Put this quote, with its citation, into “\(t)” at the cursor")
+                    .help("Put this quote, with its citation, into “\(t)” at the cursor (the paper or its parking lot, whichever you last wrote in)")
                 }
                 if fromPhoto && !note.quote.isEmpty {
                     Button {
@@ -6384,6 +6394,43 @@ enum WritingMarkup {
         guard let p = previous else { return s }
         return (p == 32 || p == 9 || p == 10 || p == 13) ? s : " " + s
     }
+
+    // MARK: the parking lot: loose notes and ideas, kept in the paper's own file below the paper
+
+    /// The line between the paper and its parking lot. An HTML comment, so it doesn't show in rendered Markdown.
+    static let parkingMarker = "<!-- Parking lot: notes below this line are not part of the paper -->"
+
+    /// The marker line (with its line end): the first line that starts "<!-- parking lot", any capitals. Nil if none.
+    static func parkingLine(_ text: String) -> NSRange? {
+        let ns = text as NSString
+        var i = 0
+        while i < ns.length {
+            let line = ns.lineRange(for: NSRange(location: i, length: 0))
+            let s = ns.substring(with: line).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if s.hasPrefix("<!--") && s.dropFirst(4).trimmingCharacters(in: .whitespaces).hasPrefix("parking lot") { return line }
+            i = NSMaxRange(line)
+        }
+        return nil
+    }
+
+    /// A note's text as the paper and its parking lot. With no marker line it's all paper.
+    static func split(_ text: String) -> (paper: String, lot: String) {
+        guard let r = parkingLine(text) else { return (text, "") }
+        let ns = text as NSString
+        var paper = ns.substring(to: r.location)
+        var lot = ns.substring(from: NSMaxRange(r))
+        while let c = paper.last, c.isNewline { paper.removeLast() }
+        while let c = lot.first, c.isNewline { lot.removeFirst() }
+        return (paper, lot)
+    }
+
+    /// The file's text: the paper, then (only if the parking lot has something in it) the marker line and the notes.
+    static func join(paper: String, lot: String) -> String {
+        guard lot.contains(where: { !$0.isWhitespace }) else { return paper }
+        var p = paper
+        while let c = p.last, c.isNewline { p.removeLast() }
+        return (p.isEmpty ? "" : p + "\n\n") + parkingMarker + "\n\n" + lot
+    }
 }
 
 /// Which note is open in Writing, for "Insert in Draft" (kept apart so note cards don't redraw as you type).
@@ -6392,14 +6439,20 @@ final class DraftTarget: ObservableObject {
     @Published var title: String?
 }
 
-/// A paper cited in the open draft, and how often.
+/// A paper cited in the open draft, and how often (or, with `toUse`, only in its parking lot: how often there).
 struct CitedPaper: Identifiable, Equatable {
     let key: String
     let count: Int
     let entry: BibEntry?
+    var toUse = false
     var id: String { key }
-    static func == (a: CitedPaper, b: CitedPaper) -> Bool { a.key == b.key && a.count == b.count && (a.entry == nil) == (b.entry == nil) }
+    static func == (a: CitedPaper, b: CitedPaper) -> Bool {
+        a.key == b.key && a.count == b.count && a.toUse == b.toUse && (a.entry == nil) == (b.entry == nil)
+    }
 }
+
+/// The two halves of a paper in Writing: the paper itself (top) and its parking lot of loose notes (bottom).
+enum WritingPane: String { case paper, lot }
 
 /// A Markdown file in the Writing folder.
 struct WNote: Identifiable, Equatable {
@@ -6419,24 +6472,72 @@ final class Writing: ObservableObject {
     @Published private(set) var current: String?
     @Published var query = "" { didSet { if query != oldValue { runSearch() } } }
     @Published private(set) var found: [WNote]?
+    /// words in the paper (the top half), and in its parking lot (the bottom half)
     @Published private(set) var words = 0
+    @Published private(set) var lotWords = 0
+    @Published private(set) var lotEmpty = true
     @Published private(set) var status = ""
-    /// the papers the open draft cites: most cited first, keys not in library.bib last
+    /// the papers the open draft cites: most cited first, keys not in library.bib last; then those only in the parking lot
     @Published private(set) var references: [CitedPaper] = []
     private var refWork: DispatchWorkItem?
+    /// where the divider between paper and parking lot is, per note (the paper's share of the height)
+    @Published private(set) var splits: [String: Double] = (UserDefaults.standard.dictionary(forKey: "writingSplits") as? [String: Double]) ?? [:]
+    static let defaultSplit = 0.65
 
-    /// the editor, while the window is open
-    weak var editor: WritingTextView?
-    /// the note the editor is showing
-    var editorPath: String?
-    /// the open note's text as typed
+    /// the editors, while the Writing side is showing
+    weak var paperEditor: WritingTextView?
+    weak var lotEditor: WritingTextView?
+    /// the half last clicked or typed in: where Bold, Italic, ⌘F and Insert go
+    var lastPane: WritingPane = .paper
+    /// the editor for ⌘B, ⌘I, ⌘F and Insert: the half last written in
+    var editor: WritingTextView? {
+        if lastPane == .lot, let l = lotEditor, l.window != nil { return l }
+        return paperEditor
+    }
+    /// the note each editor is showing (cleared to make them show the model's text again)
+    var shownPaths: [WritingPane: String] = [:]
+    /// the open note's text as in the file (paper, marker line, parking lot), and its two halves as typed
     private(set) var text = ""
+    private(set) var paperText = ""
+    private(set) var lotText = ""
     private var savedText = ""
     private var savedDate: Date?
     private var saveWork: DispatchWorkItem?
-    var lastSelection = NSRange(location: 0, length: 0)
-    private var selections: [String: NSRange] = [:]
+    /// where the cursor is in each half
+    var lastSelections: [WritingPane: NSRange] = [:]
+    private var selections: [String: [WritingPane: NSRange]] = [:]
     private var cache: [String: (date: Date, folded: String, text: String)] = [:]
+
+    /// Is the parking lot showing (Toolbar ▸ Parking Lot)?
+    static var parkingLotShown: Bool { UserDefaults.standard.object(forKey: "showParkingLot") as? Bool ?? true }
+
+    /// The note's text as read from its file: split into paper and parking lot, words counted.
+    private func load(_ t: String) {
+        text = t
+        let s = WritingMarkup.split(t)
+        paperText = s.paper
+        lotText = s.lot
+        countWords()
+    }
+
+    private func countWords() {
+        let w = WritingMarkup.wordCount(paperText), l = WritingMarkup.wordCount(lotText)
+        let e = !lotText.contains(where: { !$0.isWhitespace })
+        if w != words { words = w }
+        if l != lotWords { lotWords = l }
+        if e != lotEmpty { lotEmpty = e }
+    }
+
+    /// "1 word", "1,204 words"
+    static func count(_ n: Int) -> String { n == 1 ? "1 word" : "\(n.formatted()) words" }
+
+    /// The paper's share of the height for a note.
+    func split(for path: String) -> Double { splits[path] ?? Writing.defaultSplit }
+
+    func setSplit(_ f: Double, for path: String, save: Bool = false) {
+        splits[path] = min(0.92, max(0.12, f))
+        if save { UserDefaults.standard.set(splits, forKey: "writingSplits") }
+    }
 
     var folder: String { Paths.writing }
     var shown: [WNote] { found ?? notes }
@@ -6487,9 +6588,8 @@ final class Writing: ObservableObject {
             if !fm.fileExists(atPath: c) { close() }
             else if text == savedText, let d = date(of: c), d != savedDate, let t = read(c) {
                 // changed outside PDF Search, with nothing unsaved here: show the new text
-                text = t; savedText = t; savedDate = d
-                words = WritingMarkup.wordCount(t)
-                editorPath = nil
+                load(t); savedText = t; savedDate = d
+                shownPaths = [:]
                 objectWillChange.send()
                 updateReferences(now: true)
             }
@@ -6517,16 +6617,16 @@ final class Writing: ObservableObject {
     func open(_ path: String) {
         guard path != current else { return }
         flush()
-        if let c = current { selections[c] = lastSelection }
+        if let c = current { selections[c] = lastSelections }
         guard let t = read(path) else {
             NSSound.beep()
             status = "Couldn't open \(Writing.title(of: path))"
             return
         }
-        text = t; savedText = t; savedDate = date(of: path)
+        load(t); savedText = t; savedDate = date(of: path)
         current = path
-        lastSelection = selections[path] ?? NSRange(location: 0, length: 0)
-        words = WritingMarkup.wordCount(t)
+        lastSelections = selections[path] ?? [:]
+        lastPane = .paper
         status = ""
         DraftTarget.shared.title = currentTitle
         UserDefaults.standard.set(path, forKey: "writingOpen")
@@ -6547,6 +6647,33 @@ final class Writing: ObservableObject {
             Library.shared.setCited([:], title: nil)
             return
         }
+        let paper = Writing.citations(paperText), lot = Writing.citations(lotText)
+        let bib = Library.shared.bib
+        func entry(_ k: String) -> BibEntry? { bib.libraryByStem[k] ?? bib.libraryByStem[BibIndex.norm(k)] }
+        func ordered(_ list: [(Int, CitedPaper)]) -> [CitedPaper] {
+            list.sorted { a, b in
+                if (a.1.entry == nil) != (b.1.entry == nil) { return a.1.entry != nil }
+                if a.1.count != b.1.count { return a.1.count > b.1.count }
+                return a.0 < b.0
+            }.map { $0.1 }
+        }
+        let cited = ordered(paper.order.enumerated().map { (i, k) -> (Int, CitedPaper) in
+            (i, CitedPaper(key: k, count: paper.counts[k] ?? 0, entry: entry(k)))
+        })
+        // papers only in the parking lot: to use, in the order they're there
+        let toUse = lot.order.filter { paper.counts[$0] == nil }.map { k -> CitedPaper in
+            CitedPaper(key: k, count: lot.counts[k] ?? 0, entry: entry(k), toUse: true)
+        }
+        let all = cited + toUse.filter { $0.entry != nil } + toUse.filter { $0.entry == nil }
+        if all != references { references = all }
+        // Search in ▸ Cited in… covers both; papers only in the parking lot come last
+        var counts = paper.counts
+        for k in lot.order where counts[k] == nil { counts[k] = 0 }
+        Library.shared.setCited(counts, title: currentTitle)
+    }
+
+    /// The papers cited in a piece of writing: how often each, and in the order first cited.
+    static func citations(_ text: String) -> (counts: [String: Int], order: [String]) {
         var counts: [String: Int] = [:], order: [String] = []
         for l in WritingMarkup.markup(text).links {
             if case .paper(let k, _) = l.target {
@@ -6554,35 +6681,26 @@ final class Writing: ObservableObject {
                 counts[k, default: 0] += 1
             }
         }
-        let bib = Library.shared.bib
-        let list = order.enumerated().map { (i, k) -> (Int, CitedPaper) in
-            (i, CitedPaper(key: k, count: counts[k] ?? 0, entry: bib.libraryByStem[k] ?? bib.libraryByStem[BibIndex.norm(k)]))
-        }
-        let sorted = list.sorted { a, b in
-            if (a.1.entry == nil) != (b.1.entry == nil) { return a.1.entry != nil }
-            if a.1.count != b.1.count { return a.1.count > b.1.count }
-            return a.0 < b.0
-        }.map { $0.1 }
-        if sorted != references { references = sorted }
-        Library.shared.setCited(counts, title: currentTitle)
+        return (counts, order)
     }
 
     private func close() {
         saveWork?.cancel()
         current = nil
-        editorPath = nil
-        text = ""; savedText = ""; savedDate = nil
-        words = 0
+        shownPaths = [:]
+        load(""); savedText = ""; savedDate = nil
+        lastSelections = [:]
         status = ""
         DraftTarget.shared.title = nil
         UserDefaults.standard.removeObject(forKey: "writingOpen")
         updateReferences(now: true)
     }
 
-    /// The editor's text changed: saved a second after typing stops.
-    func edited(_ t: String) {
-        text = t
-        words = WritingMarkup.wordCount(t)
+    /// One of the editors' text changed: saved a second after typing stops.
+    func edited(_ t: String, in pane: WritingPane) {
+        if pane == .lot { lotText = t } else { paperText = t }
+        text = WritingMarkup.join(paper: paperText, lot: lotText)
+        countWords()
         updateReferences()
         if !status.isEmpty { status = "" }
         saveWork?.cancel()
@@ -6652,7 +6770,7 @@ final class Writing: ObservableObject {
         reload()
         open(path)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            if let tv = self.editor { tv.window?.makeFirstResponder(tv) }
+            if let tv = self.paperEditor { tv.window?.makeFirstResponder(tv) }
         }
         return path
     }
@@ -6683,9 +6801,10 @@ final class Writing: ObservableObject {
             return
         }
         if let s = selections.removeValue(forKey: path) { selections[new] = s }
+        if let f = splits.removeValue(forKey: path) { setSplit(f, for: new, save: true) }
         if current == path {
             current = new
-            editorPath = new
+            for (pane, shown) in shownPaths where shown == path { shownPaths[pane] = new }
             savedDate = date(of: new)
             DraftTarget.shared.title = currentTitle
             UserDefaults.standard.set(new, forKey: "writingOpen")
@@ -6801,24 +6920,29 @@ final class Writing: ObservableObject {
     /// the Writing side is showing (so ⌘F, Undo and Redo go to the editor)
     var editorShown: Bool { Library.shared.page == .writing && editor?.window != nil }
 
-    /// Puts text (a quote with its citation) into the open note at the cursor. False if no note is open.
+    /// Puts text (a quote with its citation) into the open note at the cursor of the half last written in
+    /// (the paper, or its parking lot if that's showing). Which half it went into; nil if no note is open.
     @discardableResult
-    func insert(_ s: String) -> Bool {
-        guard let p = current else { return false }
-        if let tv = editor, tv.window != nil, editorPath == p {
+    func insert(_ s: String) -> WritingPane? {
+        guard let p = current else { return nil }
+        let pane: WritingPane = lastPane == .lot && Writing.parkingLotShown ? .lot : .paper
+        if let tv = pane == .lot ? lotEditor : paperEditor, tv.window != nil, shownPaths[pane] == p {
             tv.insertAtCursor(s)
-            return true
+            return pane
         }
-        // the window is closed: into the file, where the cursor was
-        let ns = text as NSString
-        let at = min(NSMaxRange(lastSelection), ns.length)
+        // the Writing side isn't showing: into that half's text, where its cursor was
+        let ns = (pane == .lot ? lotText : paperText) as NSString
+        let at = min(NSMaxRange(lastSelections[pane] ?? NSRange(location: ns.length, length: 0)), ns.length)
         let piece = WritingMarkup.spaced(s, after: at > 0 ? ns.character(at: at - 1) : nil)
-        text = ns.replacingCharacters(in: NSRange(location: at, length: 0), with: piece)
-        lastSelection = NSRange(location: at + (piece as NSString).length, length: 0)
-        words = WritingMarkup.wordCount(text)
+        let t = ns.replacingCharacters(in: NSRange(location: at, length: 0), with: piece)
+        lastSelections[pane] = NSRange(location: at + (piece as NSString).length, length: 0)
+        if pane == .lot { lotText = t } else { paperText = t }
+        text = WritingMarkup.join(paper: paperText, lot: lotText)
+        shownPaths[pane] = nil
+        countWords()
         updateReferences(now: true)
         flush()
-        return true
+        return pane
     }
 
     /// ⌘F in Writing: the editor's own find bar.
@@ -6891,11 +7015,15 @@ enum WritingStyle {
 final class WritingTextView: NoteNSTextView {
     var onLink: ((WritingMarkup.Target) -> Void)?
     static let column: CGFloat = 680
+    /// space above and below the text (less in the parking lot)
+    var topInset: CGFloat = 28
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         let side = max(28, floor((newSize.width - WritingTextView.column) / 2))
-        if abs(textContainerInset.width - side) > 0.5 { textContainerInset = NSSize(width: side, height: 28) }
+        if abs(textContainerInset.width - side) > 0.5 || textContainerInset.height != topInset {
+            textContainerInset = NSSize(width: side, height: topInset)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -6944,6 +7072,8 @@ final class WritingTextView: NoteNSTextView {
 
 struct WritingEditor: NSViewRepresentable {
     let path: String
+    /// the paper (top) or its parking lot (bottom)
+    var pane: WritingPane = .paper
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -6982,56 +7112,68 @@ struct WritingEditor: NSViewRepresentable {
             case .paper(let key, let page): Writing.shared.openPaper(key, page: page)
             }
         }
+        let side = pane
+        if side == .lot { tv.topInset = 14 }
+        tv.onFocus = { on in if on { Writing.shared.lastPane = side } }
         tv.delegate = context.coordinator
         tv.textStorage?.delegate = context.coordinator
         scroll.documentView = tv
         context.coordinator.tv = tv
-        Writing.shared.editor = tv
+        context.coordinator.pane = side
+        if side == .lot { Writing.shared.lotEditor = tv } else { Writing.shared.paperEditor = tv }
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator
         guard let tv = c.tv else { return }
-        Writing.shared.editor = tv
-        if c.shownPath != path || Writing.shared.editorPath != path { c.show(path) }
+        if pane == .lot { Writing.shared.lotEditor = tv } else { Writing.shared.paperEditor = tv }
+        if c.shownPath != path || Writing.shared.shownPaths[pane] != path { c.show(path) }
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         Writing.shared.flush()
-        Writing.shared.editorPath = nil
+        Writing.shared.shownPaths[coordinator.pane] = nil
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate {
         weak var tv: WritingTextView?
         var shownPath: String?
+        var pane: WritingPane = .paper
+        /// true while `show` puts the model's text in (so it isn't taken as typing or a cursor move)
+        private var showing = false
 
-        /// Shows a note that was just opened (its text comes from the model).
+        /// Shows a note that was just opened: its paper or its parking lot, from the model.
         func show(_ path: String) {
             guard let tv = tv else { return }
             let w = Writing.shared
+            let saved = w.lastSelections[pane]
+            showing = true
             tv.closeList()
-            tv.string = w.text
+            tv.string = pane == .lot ? w.lotText : w.paperText
             if let s = tv.textStorage { WritingStyle.apply(to: s, in: NSRange(location: 0, length: s.length)) }
             tv.typingAttributes = WritingStyle.base
             tv.undoManager?.removeAllActions()
             shownPath = path
-            w.editorPath = path
+            w.shownPaths[pane] = path
             let len = (tv.string as NSString).length
-            let sel = NSRange(location: min(w.lastSelection.location, len), length: 0)
+            // the paper opens where you were; the parking lot, at the end, where new notes go
+            let sel = NSRange(location: min(saved?.location ?? (pane == .lot ? len : 0), len), length: 0)
             tv.setSelectedRange(sel)
             tv.scrollRangeToVisible(sel)
+            w.lastSelections[pane] = sel
+            showing = false
         }
 
         func textDidChange(_ notification: Notification) {
-            guard let tv = tv else { return }
-            Writing.shared.edited(tv.string)
+            guard let tv = tv, !showing else { return }
+            Writing.shared.edited(tv.string, in: pane)
             tv.updateList()
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let tv = tv else { return }
-            Writing.shared.lastSelection = tv.selectedRange()
+            guard let tv = tv, !showing else { return }
+            Writing.shared.lastSelections[pane] = tv.selectedRange()
             if tv.listShown { tv.updateList() }
         }
 
@@ -7049,6 +7191,7 @@ struct WritingEditor: NSViewRepresentable {
 struct WritingView: View {
     @ObservedObject private var w = Writing.shared
     @AppStorage("showReferences") private var showReferences = true
+    @AppStorage("showParkingLot") private var showParkingLot = true
 
     private var folderShown: String { w.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
 
@@ -7065,6 +7208,12 @@ struct WritingView: View {
             ToolbarItem(placement: .primaryAction) {
                 Button { w.newNote() } label: { Label("New Note", systemImage: "square.and.pencil") }
                     .help("New note (⌘N)")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: $showParkingLot) { Text("Parking Lot") }
+                    .toggleStyle(.button)
+                    .disabled(w.current == nil)
+                    .help("Show or hide the parking lot under the paper: loose notes and ideas, kept in the same file")
             }
             ToolbarItem(placement: .primaryAction) {
                 Toggle(isOn: $showReferences) { Text("References") }
@@ -7121,10 +7270,16 @@ struct WritingView: View {
         if let p = w.current {
             HStack(spacing: 0) {
             VStack(spacing: 0) {
-                WritingEditor(path: p)
+                if showParkingLot {
+                    PaperAndParkingLot(path: p)
+                } else {
+                    WritingEditor(path: p, pane: .paper)
+                }
                 Divider()
                 HStack {
-                    Text(w.words == 1 ? "1 word" : "\(w.words) words")
+                    if !showParkingLot {
+                        Text(Writing.count(w.words) + (w.lotWords > 0 ? " · \(Writing.count(w.lotWords)) in the parking lot (hidden)" : ""))
+                    }
                     Spacer()
                     Text(w.status.isEmpty ? "⌘-click a citation to open the paper" : w.status)
                         .lineLimit(1)
@@ -7152,6 +7307,78 @@ struct WritingView: View {
     }
 }
 
+/// Writing with the parking lot showing: the paper on top, its parking lot below, and between them a bar
+/// with each half's word count that you drag to move the divider (kept for each paper).
+struct PaperAndParkingLot: View {
+    let path: String
+    @ObservedObject private var w = Writing.shared
+    @State private var dragFrom: Double?
+    @State private var hovering = false
+    private let bar: CGFloat = 26
+
+    var body: some View {
+        GeometryReader { g in
+            let room = max(Double(g.size.height - bar), 1)
+            let top = CGFloat(max(60, min(room - 60, room * w.split(for: path))))
+            VStack(spacing: 0) {
+                WritingEditor(path: path, pane: .paper)
+                    .frame(height: top)
+                divider(room: room)
+                WritingEditor(path: path, pane: .lot)
+                    .overlay {
+                        if w.lotEmpty {
+                            Text("Parking lot: loose notes and ideas for this paper.\nThey're kept in the same file, below the paper, and aren't counted in its words.")
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.tertiary)
+                                .padding(24)
+                                .allowsHitTesting(false)
+                        }
+                    }
+            }
+        }
+    }
+
+    private func divider(room: Double) -> some View {
+        HStack(spacing: 6) {
+            Text("Paper").fontWeight(.semibold)
+            Text(Writing.count(w.words)).monospacedDigit()
+            Spacer()
+            Capsule().fill(Color.secondary.opacity(0.45)).frame(width: 36, height: 4)
+            Spacer()
+            Text("Parking Lot").fontWeight(.semibold)
+            Text(Writing.count(w.lotWords)).monospacedDigit()
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .frame(height: bar)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .top) { Divider() }
+        .overlay(alignment: .bottom) { Divider() }
+        .contentShape(Rectangle())
+        .onHover { inside in
+            guard inside != hovering else { return }
+            hovering = inside
+            if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+        }
+        .onDisappear { if hovering { NSCursor.pop(); hovering = false } }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { v in
+                    let from = dragFrom ?? w.split(for: path)
+                    if dragFrom == nil { dragFrom = from }
+                    w.setSplit(from + Double(v.translation.height) / room, for: path)
+                }
+                .onEnded { _ in
+                    dragFrom = nil
+                    w.setSplit(w.split(for: path), for: path, save: true)
+                }
+        )
+        .help("The paper above, its parking lot below. Drag to move the divider.")
+    }
+}
+
 /// The right-hand column in Writing: every paper the open draft cites, most cited first. Click one to open it.
 struct ReferencesColumn: View {
     @ObservedObject private var w = Writing.shared
@@ -7161,27 +7388,41 @@ struct ReferencesColumn: View {
             HStack {
                 Text("References").font(.headline)
                 Spacer()
-                Text("\(w.references.count)").foregroundStyle(.secondary).monospacedDigit()
+                Text("\(cited.count)").foregroundStyle(.secondary).monospacedDigit()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             Divider()
             if w.references.isEmpty {
-                Text("Papers you cite with @ appear here, most cited first.")
+                Text("Papers you cite with @ appear here, most cited first. Papers cited only in the parking lot are listed below them, under To Use.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(12)
                 Spacer()
             } else {
-                List(w.references) { r in
-                    ReferenceRow(ref: r)
-                        .contentShape(Rectangle())
-                        .onTapGesture { w.openPaper(r.key, page: "") }
+                List {
+                    ForEach(cited) { r in row(r) }
+                    if !toUse.isEmpty {
+                        Section {
+                            ForEach(toUse) { r in row(r) }
+                        } header: {
+                            Text("To Use · in the parking lot")
+                        }
+                    }
                 }
             }
         }
         .frame(width: 270)
+    }
+
+    private var cited: [CitedPaper] { w.references.filter { !$0.toUse } }
+    private var toUse: [CitedPaper] { w.references.filter { $0.toUse } }
+
+    private func row(_ r: CitedPaper) -> some View {
+        ReferenceRow(ref: r)
+            .contentShape(Rectangle())
+            .onTapGesture { w.openPaper(r.key, page: "") }
     }
 }
 
@@ -7192,7 +7433,7 @@ struct ReferenceRow: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 if let e = ref.entry {
-                    Text(e.shortCite).lineLimit(1)
+                    Text(e.shortCite).lineLimit(1).foregroundStyle(ref.toUse ? Color.secondary : Color.primary)
                     Text(e.title).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 } else {
                     Text("@" + ref.key).foregroundStyle(.orange).lineLimit(1)
@@ -7200,10 +7441,14 @@ struct ReferenceRow: View {
                 }
             }
             Spacer(minLength: 4)
-            Text("\(ref.count)×").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            if !ref.toUse {
+                Text("\(ref.count)×").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            }
         }
         .padding(.vertical, 2)
-        .help(ref.entry == nil ? "@\(ref.key) isn't in library.bib" : "Cited \(ref.count) times. Click to open the paper.")
+        .help(ref.entry == nil ? "@\(ref.key) isn't in library.bib"
+              : ref.toUse ? "In the parking lot, not cited in the paper yet. Click to open the paper."
+              : "Cited \(ref.count) times. Click to open the paper.")
     }
 }
 
