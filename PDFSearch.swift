@@ -139,6 +139,8 @@ struct SettingsView: View {
     @State private var writing = Paths.writing
     @AppStorage("straightenPages") private var straightenPages = true
     @State private var claudeKey = ClaudeReader.key ?? ""
+    @AppStorage("claudeViaAnt") private var claudeViaAnt = true
+    @State private var antStatus = ""
     @State private var style = MarkingStyle.load(from: Library.photoInbox)
 
     var body: some View {
@@ -173,11 +175,24 @@ struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: claudeKey) { k in ClaudeReader.setKey(k) }
                 }
-                Text("Optional. Paste a Claude API key here for higher-quality reading of book photos: exact quotes, handwriting, parentheses and page numbers. Your photos are sent to Anthropic, and use is billed to that key. Without a key, everything still works using your Mac's own text recognition, and nothing leaves this Mac.")
+                Toggle("Use my sign-in from Anthropic's ant tool (no key needed)", isOn: $claudeViaAnt)
+                    .toggleStyle(.checkbox)
+                    .onChange(of: claudeViaAnt) { _ in
+                        AntLogin.forget()
+                        Task { antStatus = await AntLogin.statusLine() }
+                    }
+                if claudeViaAnt && !antStatus.isEmpty {
+                    Text(antStatus)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text("Optional. Claude gives higher-quality reading of book photos: exact quotes, handwriting, parentheses and page numbers. Sign in once with Anthropic's ant tool, or paste a Claude API key. Your photos are sent to Anthropic, and use is billed to your Claude Console account. With neither, everything still works using your Mac's own text recognition, and nothing leaves this Mac.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.vertical, 4)
+            .task { antStatus = await AntLogin.statusLine() }
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Straighten pages in book photos", isOn: $straightenPages)
                     .toggleStyle(.checkbox)
@@ -10515,9 +10530,62 @@ struct PagePhoto {
     }
 }
 
-/// The optional Claude step. With an API key in Settings, each page photo is read by Claude for exact quotes,
-/// handwriting, parentheses and page numbers. With no key, nothing leaves the Mac. The key is kept in a private file
-/// rather than the Keychain, which would ask for permission again after every build.
+/// Signing in to Claude with Anthropic's `ant` command-line tool (`ant auth login`), so no API key is needed.
+/// `ant auth print-credentials --access-token` prints a short-lived token, renewing it first when it is about to run out;
+/// it goes in `Authorization: Bearer`, not `x-api-key`. A Mac app doesn't get Terminal's PATH, so `ant` is looked for
+/// where Homebrew and `go install` put it. Off when Settings ▸ "Use my sign-in from Anthropic's ant tool" is off.
+enum AntLogin {
+    static var wanted: Bool { UserDefaults.standard.object(forKey: "claudeViaAnt") as? Bool ?? true }
+    static var tool: String? {
+        let places = ["/opt/homebrew/bin/ant", "/usr/local/bin/ant", NSHomeDirectory() + "/go/bin/ant"]
+        return places.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+    private static let lock = NSLock()
+    private static var cached: (token: String, at: Date)?
+    /// The sign-in's access token, or nil if ant isn't installed, isn't signed in, or is turned off in Settings.
+    /// Kept for five minutes, so a batch of pages asks ant once.
+    static func token() -> String? {
+        guard wanted, let tool = AntLogin.tool else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        if let c = cached, Date().timeIntervalSince(c.at) < 300 { return c.token }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = ["auth", "print-credentials", "--access-token"]
+        var env = ProcessInfo.processInfo.environment     // a key or token in the environment would win over the sign-in
+        env["ANTHROPIC_API_KEY"] = nil
+        env["ANTHROPIC_AUTH_TOKEN"] = nil
+        p.environment = env
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0,
+              let t = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !t.isEmpty, !t.contains(where: { $0.isWhitespace }) else { return nil }
+        cached = (t, Date())
+        return t
+    }
+    static func forget() { lock.lock(); cached = nil; lock.unlock() }
+    /// One line for Settings saying where the sign-in stands and what to type if it isn't there.
+    static func statusLine() async -> String {
+        await Task.detached(priority: .userInitiated) { () -> String in
+            guard AntLogin.tool != nil else {
+                return "Anthropic's ant tool isn't installed. In Terminal, run “brew install anthropics/tap/ant”, then “ant auth login”."
+            }
+            return AntLogin.token() != nil
+                ? "✓ Signed in with the ant tool. Claude reads photos with no API key."
+                : "The ant tool is installed but not signed in. In Terminal, run “ant auth login”."
+        }.value
+    }
+}
+
+/// The optional Claude step. Signed in with the ant tool (`AntLogin`), or with an API key in Settings, each page photo
+/// is read by Claude for exact quotes, handwriting, parentheses and page numbers. The sign-in is used first; a key
+/// is the fallback. With neither, nothing leaves the Mac. The key is kept in a private file rather than the Keychain,
+/// which would ask for permission again after every build.
 enum ClaudeReader {
     static let model = "claude-sonnet-5-5"
     private static var keyFile: URL {
@@ -10537,11 +10605,21 @@ enum ClaudeReader {
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFile.path)
     }
 
-    static func read(_ photo: PagePhoto, key: String, style: MarkingStyle) async -> ClaudePage? {
+    /// Whether Claude can be asked at all: a key in Settings, or the ant tool to sign in with.
+    static var available: Bool { key != nil || (AntLogin.wanted && AntLogin.tool != nil) }
+    /// The header that proves who is asking: the ant sign-in if there is one, otherwise the key.
+    static func credential() -> (field: String, value: String, signedIn: Bool)? {
+        if let t = AntLogin.token() { return ("Authorization", "Bearer " + t, true) }
+        if let k = key { return ("x-api-key", k, false) }
+        return nil
+    }
+    static let noCredential = "there's no sign-in. In Terminal, run “ant auth login”, or paste an API key in PDF Search ▸ Settings"
+
+    static func read(_ photo: PagePhoto, style: MarkingStyle) async -> ClaudePage? {
         guard let url = URL(string: "https://api.anthropic.com/v1/messages") else { return nil }
+        guard var cred = credential() else { problem = noCredential; return nil }
         var req = URLRequest(url: url, timeoutInterval: 180)
         req.httpMethod = "POST"
-        req.setValue(key, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         req.setValue("application/json", forHTTPHeaderField: "content-type")
         let body: [String: Any] = [
@@ -10555,6 +10633,9 @@ enum ClaudeReader {
         req.httpBody = data
         for attempt in 0..<5 {
             var wait = attempt + 1
+            req.setValue(nil, forHTTPHeaderField: "x-api-key")
+            req.setValue(nil, forHTTPHeaderField: "Authorization")
+            req.setValue(cred.value, forHTTPHeaderField: cred.field)
             if let got = try? await URLSession.shared.data(for: req), let answer = got.1 as? HTTPURLResponse {
                 if answer.statusCode == 200 {
                     if let j = (try? JSONSerialization.jsonObject(with: got.0)) as? [String: Any],
@@ -10564,8 +10645,13 @@ enum ClaudeReader {
                 } else if answer.statusCode == 429 || answer.statusCode >= 500 {     // busy: wait and try again
                     problem = "the service was busy (\(answer.statusCode))"
                     wait = max((attempt + 1) * 8, Int(answer.value(forHTTPHeaderField: "retry-after") ?? "") ?? 0)
+                } else if answer.statusCode == 401 && cred.signedIn && attempt == 0 {     // the token may have just run out
+                    AntLogin.forget()
+                    guard let fresh = credential() else { problem = noCredential; return nil }
+                    cred = fresh
+                    wait = 0
                 } else {
-                    problem = ClaudeReader.explain(answer.statusCode, got.0)
+                    problem = ClaudeReader.explain(answer.statusCode, got.0, signedIn: cred.signedIn)
                     return nil
                 }
             } else {
@@ -10579,12 +10665,14 @@ enum ClaudeReader {
     static var problem = ""
 
     /// What a refusal means, in words, with Anthropic's own message.
-    static func explain(_ status: Int, _ body: Data) -> String {
+    static func explain(_ status: Int, _ body: Data, signedIn: Bool = false) -> String {
         let said = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])
             .flatMap { $0["error"] as? [String: Any] }.flatMap { $0["message"] as? String } ?? ""
         let quoted = said.isEmpty ? "" : ": “\(said)”"
         switch status {
-        case 401: return "Anthropic didn't accept the API key in Settings (401\(quoted)). Make a new key at console.anthropic.com ▸ API Keys and paste it into PDF Search ▸ Settings"
+        case 401 where signedIn: return "Anthropic didn't accept your sign-in from the ant tool (401\(quoted)). In Terminal, run “ant auth login” again"
+        case 401: return "Anthropic didn't accept the API key in Settings (401\(quoted)). To skip keys, sign in once with Anthropic's ant tool: in Terminal, run “brew install anthropics/tap/ant”, then “ant auth login”"
+        case 403 where signedIn: return "your ant sign-in isn't allowed to do this (403\(quoted))"
         case 403: return "the API key isn't allowed to do this (403\(quoted))"
         case 400 where said.lowercased().contains("credit"): return "the API account is out of credit (400\(quoted)). Add credit at console.anthropic.com ▸ Billing"
         default: return "the service said no (\(status)\(quoted))"
@@ -11219,7 +11307,7 @@ extension Library {
         var kinds = [String?](repeating: nil, count: photos.count)      // cover, back, copyright or page, from Claude
         var turns = [Int](repeating: 0, count: photos.count)
         var unread = 0
-        if let key = ClaudeReader.key {
+        if ClaudeReader.available {
             func use(_ i: Int, _ page: ClaudePage) {
                 photos[i].passages = ClaudeReading.apply(page, to: photos[i].passages, lines: photos[i].lines)
                 if let n = page.number { numbers[i] = n }
@@ -11235,7 +11323,7 @@ extension Library {
                 showFlash("Claude is reading page \(min(finished + 1, wanted.count)) of \(wanted.count)…", seconds: 180)
                 let some = wanted[batch..<min(batch + 8, wanted.count)]
                 let answers = await withTaskGroup(of: (Int, ClaudePage?).self) { group -> [(Int, ClaudePage?)] in
-                    for i in some { let p = photos[i]; group.addTask { (i, await ClaudeReader.read(p, key: key, style: style)) } }
+                    for i in some { let p = photos[i]; group.addTask { (i, await ClaudeReader.read(p, style: style)) } }
                     var all: [(Int, ClaudePage?)] = []
                     for await a in group { all.append(a) }
                     return all
@@ -11249,7 +11337,7 @@ extension Library {
             // anything that failed in the rush gets a turn of its own
             for i in missed.sorted() {
                 showFlash("Claude is rereading a page…", seconds: 180)
-                guard let page = await ClaudeReader.read(photos[i], key: key, style: style) else { unread += 1; continue }
+                guard let page = await ClaudeReader.read(photos[i], style: style) else { unread += 1; continue }
                 use(i, page)
             }
             // a page the wrong way up is turned and read again, and Claude checks it once more; a cover is cut out
@@ -11263,7 +11351,7 @@ extension Library {
                     }).value else { break }
                     photos[i] = again
                     turns[i] = 0
-                    guard turn != 0, let page = await ClaudeReader.read(again, key: key, style: style) else { break }
+                    guard turn != 0, let page = await ClaudeReader.read(again, style: style) else { break }
                     use(i, page)
                     // done once it reads the right way up and is still what it was taken for
                     if turns[i] == 0 && (kinds[i] == BookPages.cover) == cover { break }
