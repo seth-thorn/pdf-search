@@ -6505,6 +6505,8 @@ final class Writing: ObservableObject {
     private var saveWork: DispatchWorkItem?
     /// where the cursor is in each half
     var lastSelections: [WritingPane: NSRange] = [:]
+    /// how far each half of each note is scrolled (top of the view, in points), so it comes back as you left it
+    var scrolls: [String: [WritingPane: CGFloat]] = [:]
     private var selections: [String: [WritingPane: NSRange]] = [:]
     private var cache: [String: (date: Date, folded: String, text: String)] = [:]
 
@@ -6802,6 +6804,7 @@ final class Writing: ObservableObject {
         }
         if let s = selections.removeValue(forKey: path) { selections[new] = s }
         if let f = splits.removeValue(forKey: path) { setSplit(f, for: new, save: true) }
+        if let sc = scrolls.removeValue(forKey: path) { scrolls[new] = sc }
         if current == path {
             current = new
             for (pane, shown) in shownPaths where shown == path { shownPaths[pane] = new }
@@ -6939,6 +6942,7 @@ final class Writing: ObservableObject {
         if pane == .lot { lotText = t } else { paperText = t }
         text = WritingMarkup.join(paper: paperText, lot: lotText)
         shownPaths[pane] = nil
+        scrolls[p]?[pane] = nil     // so that half opens at the quote just put in, not where it was scrolled to
         countWords()
         updateReferences(now: true)
         flush()
@@ -7120,6 +7124,7 @@ struct WritingEditor: NSViewRepresentable {
         scroll.documentView = tv
         context.coordinator.tv = tv
         context.coordinator.pane = side
+        context.coordinator.watch(scroll)
         if side == .lot { Writing.shared.lotEditor = tv } else { Writing.shared.paperEditor = tv }
         return scroll
     }
@@ -7142,12 +7147,57 @@ struct WritingEditor: NSViewRepresentable {
         var pane: WritingPane = .paper
         /// true while `show` puts the model's text in (so it isn't taken as typing or a cursor move)
         private var showing = false
+        weak var scroll: NSScrollView?
+        /// true while a kept scroll place is being put back (so the steps on the way aren't kept)
+        private var restoring = false
+
+        /// Keeps the scroll place as you scroll, so coming back from Reading finds it as it was.
+        func watch(_ s: NSScrollView) {
+            scroll = s
+            s.contentView.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(scrolled(_:)),
+                                                   name: NSView.boundsDidChangeNotification, object: s.contentView)
+        }
+
+        deinit { NotificationCenter.default.removeObserver(self) }
+
+        @objc func scrolled(_ n: Notification) {
+            guard !restoring, !showing, let s = scroll, let tv = tv, tv.window != nil, let p = shownPath else { return }
+            Writing.shared.scrolls[p, default: [:]][pane] = s.contentView.bounds.origin.y
+        }
+
+        /// Puts the view back at a kept scroll place: now, and again once SwiftUI has sized it and the text is laid out.
+        private func restore(_ y: CGFloat, path: String) {
+            restoring = true
+            let go: () -> Void = { [weak self] in
+                guard let self = self, let tv = self.tv, let s = self.scroll, self.shownPath == path else { return }
+                if let lm = tv.layoutManager, let tc = tv.textContainer { lm.ensureLayout(for: tc) }
+                let most = max(0, tv.frame.height - s.contentView.bounds.height)
+                s.contentView.scroll(to: NSPoint(x: s.contentView.bounds.origin.x, y: min(y, most)))
+                s.reflectScrolledClipView(s.contentView)
+            }
+            go()
+            DispatchQueue.main.async { [weak self] in
+                go()
+                // and the cursor back in the half you were writing in
+                if let self = self, let tv = self.tv, self.pane == Writing.shared.lastPane,
+                   let win = tv.window, win.firstResponder !== tv {
+                    win.makeFirstResponder(tv)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { go() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                go()
+                self?.restoring = false
+            }
+        }
 
         /// Shows a note that was just opened: its paper or its parking lot, from the model.
         func show(_ path: String) {
             guard let tv = tv else { return }
             let w = Writing.shared
             let saved = w.lastSelections[pane]
+            let savedY = w.scrolls[path]?[pane]
             showing = true
             tv.closeList()
             tv.string = pane == .lot ? w.lotText : w.paperText
@@ -7158,11 +7208,13 @@ struct WritingEditor: NSViewRepresentable {
             w.shownPaths[pane] = path
             let len = (tv.string as NSString).length
             // the paper opens where you were; the parking lot, at the end, where new notes go
-            let sel = NSRange(location: min(saved?.location ?? (pane == .lot ? len : 0), len), length: 0)
+            let at = min(saved?.location ?? (pane == .lot ? len : 0), len)
+            let sel = NSRange(location: at, length: min(saved?.length ?? 0, len - at))
             tv.setSelectedRange(sel)
-            tv.scrollRangeToVisible(sel)
             w.lastSelections[pane] = sel
             showing = false
+            // back where it was scrolled to, if it was shown before; else to the cursor
+            if let y = savedY { restore(y, path: path) } else { tv.scrollRangeToVisible(sel) }
         }
 
         func textDidChange(_ notification: Notification) {
