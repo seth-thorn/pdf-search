@@ -53,6 +53,10 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 - While reading, the **Insert** button on a highlight's card puts `“the passage” [@key, p. 2]` into your draft, where the cursor was.
 - The **References** column (right) lists the papers the draft cites, most cited first; click one to open it.
 - **⌘B** bold, **⌘I** italic. The file keeps plain Markdown (`**bold**`, `*italic*`), ready for Pandoc.
+- **The parking lot** under your paper holds loose notes and ideas while you write. Each half shows its word count; drag the bar between them to resize, or click **Parking Lot** in the toolbar to hide it. **Insert** puts a quote into whichever half you last wrote in. It's all one file, so move or delete the parking lot before exporting.
+- **Format ▸ Block Quote** (⌘') sets a passage off as a quote. Return carries on a list (`- `, `1. `) or a quote, and an empty line ends it.
+- Quotation marks come out curly as you type; **Format ▸ Make Quotation Marks Curly** (⌥⌘') fixes straight ones. **Format ▸ Writing Font** changes the font.
+- Go to Reading and back and both halves are where you left them.
 
 ---
 
@@ -70,7 +74,7 @@ All of them use one plain bibliography file, `library.bib`.
 
 ## 6. Add pages from a paper book
 
-Photograph the pages you've marked, and they become part of your library. Nothing leaves your Mac except the book lookup.
+Photograph the pages you've marked, and they become part of your library. Nothing leaves your Mac except the book and cover lookup, unless you turn Claude on (below).
 
 ![A photographed book page in PDF Search: the yellow streak in the margin beside the underlined lines has become a highlight, with a note card on the right and the book's cover in the results](docs/guide/07-book-pages.jpg)
 
@@ -82,14 +86,14 @@ Photograph the pages you've marked, and they become part of your library. Nothin
 - **One book at a time.** To mix books, start each book's photos with its copyright page.
 
 **What you get:**
-- One searchable PDF for each book, with the pages in order, and new photos join it. The book shows its real cover in your results.
-- Citations use the page numbers printed in the book. If a number can't be read, PDF Search shows you the page when the import ends and asks for it. Skip it and it's cited as `p. ?` until you number it with **File ▸ Number Pages Without Numbers…** (or **File ▸ Set Printed Page Number…** for the page on screen).
-- With an API key in **Settings**, the cover goes first wherever it came in your photos, cut out and kept in its own colours, a back cover goes last, and every page is checked so that none ends up upside down or on its side.
+- One searchable PDF for each book, with the pages in order, and new photos join it. Its first page is the publisher's cover, from Open Library or Google Books (turn this off in **Settings**; **File ▸ Get Cover from the Internet** gets one for the open book).
+- Citations use the page numbers printed in the book. If a number can't be read, PDF Search shows you the page when the import ends and asks for it. Skip it and it's cited as `p. ?` until you number it with **File ▸ Number Pages Without Numbers…** (or **File ▸ Set Printed Page Number…** for the page on screen). In that window you can also turn a page left or right, call it the cover, or remove it.
+- With Claude turned on, the cover goes first wherever it came in your photos, cut out and kept in its own colours, a back cover goes last, and every page is checked so that none ends up upside down or on its side.
 - **A yellow streak in the margin** beside underlined lines becomes a highlight. Underlines with no yellow are left alone.
 - **Big pen parentheses** around a word or phrase turn it into a #tag, like `#control-of-affects`. If it isn't inside a highlight, it gets a small highlight of its own. Tags are read from the page, so one can be wrong; edit the note to fix it.
 - The text beside each highlight was read from the photo, so a word can be wrong. Select it to copy it, or click **Edit** on the card to correct it. Search and quotes use your correction.
 
-**Want exact quotes?** Add an Anthropic API key in **Settings**, and Claude reads each page for exact text, handwriting, parentheses and page numbers. Your photos are sent to Anthropic, and use is billed to that key. Without a key, everything stays on your Mac.
+**Want exact quotes?** Turn Claude on, and it reads each page for exact text, handwriting, parentheses and page numbers. No API key is needed: in Terminal, run `brew install anthropics/tap/ant`, then `ant auth login` once (it signs you in to the Claude Console in your browser). **Settings** shows whether the sign-in works. An API key pasted in **Settings** works too. Your photos are sent to Anthropic, and use is billed to your Console workspace or key. Without either, everything stays on your Mac.
 
 **Pages are cleaned up for you.** Each page is turned the right way up, its bent lines straightened and its paper whitened. Nothing is redrawn, so your pen marks stay, and you can turn straightening off in **Settings**. To have your marks read, say how you mark books in **Settings**. With nothing chosen, photos become plain searchable pages.
 

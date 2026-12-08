@@ -53,6 +53,7 @@ struct PDFSearchApp: App {
                     .keyboardShortcut("r")
                 Button("Set Printed Page Number…") { Viewer.current?.askPageNumber() }
                 Button("Number Pages Without Numbers…") { lib.askUnnumbered() }
+                Button("Get Cover from the Internet") { lib.coverForOpenBook() }
                 Button("Open Book Photos Folder") { lib.openPhotoInbox() }
                 Button("Clear Index…") { lib.confirmClear() }
             }
@@ -138,6 +139,7 @@ struct SettingsView: View {
     @State private var bib = Paths.libraryBib
     @State private var writing = Paths.writing
     @AppStorage("straightenPages") private var straightenPages = true
+    @AppStorage("coverFromInternet") private var coverFromInternet = true
     @State private var claudeKey = ClaudeReader.key ?? ""
     @AppStorage("claudeViaAnt") private var claudeViaAnt = true
     @State private var antStatus = ""
@@ -197,6 +199,14 @@ struct SettingsView: View {
                 Toggle("Straighten pages in book photos", isOn: $straightenPages)
                     .toggleStyle(.checkbox)
                 Text("Evens out bends and curved lines of print in new photos. Nothing is redrawn, so your marks stay. Books already made don't change.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 4)
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Use the publisher's cover for books from photos", isOn: $coverFromInternet)
+                    .toggleStyle(.checkbox)
+                Text("When the book's ISBN is known, its cover is fetched from Open Library or Google Books and put in as page 1, in place of a photo of the cover. For a book already made: File ▸ Get Cover from the Internet.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1284,7 +1294,9 @@ final class Thumbnails {
     /// A book cover from Open Library (no picture → .missing; no connection → .offline).
     /// Tries each ISBN (hardback and paperback often differ) at Open Library and Google Books, then, for a
     /// `book` ("title|author"), a search by title and author.
-    static func cover(_ isbns: String, book: String? = nil) -> Cover {
+    /// `large` asks for the biggest picture there is (Open Library's L size, Google's zoom 3), for a cover page.
+    static func cover(_ isbns: String, book: String? = nil, large: Bool = false) -> Cover {
+        let size = large ? "L" : "M"
         var offline = false
         func tried(_ c: Cover) -> Data? {
             switch c {
@@ -1294,12 +1306,12 @@ final class Thumbnails {
             }
         }
         let list = isbns.split(separator: " ").map(String.init)
-        for i in list { if let d = tried(picture("https://covers.openlibrary.org/b/isbn/\(i)-M.jpg?default=false")) { return .found(d) } }
-        for i in list { if let d = tried(googleCover("isbn:" + i)) { return .found(d) } }
+        for i in list { if let d = tried(picture("https://covers.openlibrary.org/b/isbn/\(i)-\(size).jpg?default=false")) { return .found(d) } }
+        for i in list { if let d = tried(googleCover("isbn:" + i, large: large)) { return .found(d) } }
         if let parts = book?.components(separatedBy: "|"), parts.count == 2 {
             let title = parts[0].components(separatedBy: CharacterSet(charactersIn: ":;")).first ?? parts[0]
-            if let d = tried(openLibrarySearch(title: title, author: parts[1])) { return .found(d) }
-            if let d = tried(googleCover("intitle:" + title + (parts[1].isEmpty ? "" : " inauthor:" + parts[1]))) { return .found(d) }
+            if let d = tried(openLibrarySearch(title: title, author: parts[1], size: size)) { return .found(d) }
+            if let d = tried(googleCover("intitle:" + title + (parts[1].isEmpty ? "" : " inauthor:" + parts[1]), large: large)) { return .found(d) }
         }
         return offline ? .offline : .missing
     }
@@ -1324,7 +1336,7 @@ final class Thumbnails {
         return s == nil ? .offline : .missing
     }
 
-    private static func googleCover(_ query: String) -> Cover {
+    private static func googleCover(_ query: String, large: Bool = false) -> Cover {
         var c = URLComponents(string: "https://www.googleapis.com/books/v1/volumes")
         c?.queryItems = [URLQueryItem(name: "q", value: query)]
         guard let api = c?.url else { return .missing }
@@ -1335,13 +1347,20 @@ final class Thumbnails {
         for item in items {
             if let v = item["volumeInfo"] as? [String: Any], let links = v["imageLinks"] as? [String: Any],
                let t = links["thumbnail"] as? String {
-                return picture(t.replacingOccurrences(of: "http://", with: "https://"))
+                let small = t.replacingOccurrences(of: "http://", with: "https://")
+                // a bigger zoom, kept only if it really is bigger (Google answers a missing size with a small stand-in)
+                if large, case .found(let big) = picture(small.replacingOccurrences(of: "&edge=curl", with: "").replacingOccurrences(of: "zoom=1", with: "zoom=3")),
+                   case .found(let little) = picture(small),
+                   let b = NSBitmapImageRep(data: big), let l = NSBitmapImageRep(data: little), b.pixelsWide > l.pixelsWide {
+                    return .found(big)
+                }
+                return picture(small)
             }
         }
         return .missing
     }
 
-    private static func openLibrarySearch(title: String, author: String) -> Cover {
+    private static func openLibrarySearch(title: String, author: String, size: String = "M") -> Cover {
         var c = URLComponents(string: "https://openlibrary.org/search.json")
         c?.queryItems = [URLQueryItem(name: "title", value: title), URLQueryItem(name: "author", value: author),
                          URLQueryItem(name: "fields", value: "cover_i"), URLQueryItem(name: "limit", value: "5")]
@@ -1351,7 +1370,7 @@ final class Thumbnails {
         guard let b = body, let j = (try? JSONSerialization.jsonObject(with: b)) as? [String: Any],
               let docs = j["docs"] as? [[String: Any]],
               let id = docs.compactMap({ $0["cover_i"] as? Int }).first else { return .missing }
-        return picture("https://covers.openlibrary.org/b/id/\(id)-M.jpg?default=false")
+        return picture("https://covers.openlibrary.org/b/id/\(id)-\(size).jpg?default=false")
     }
 }
 
@@ -11155,6 +11174,78 @@ enum BookPhotos {
     }
 }
 
+extension BookPhotos {
+    /// Whether books from photos get the publisher's cover (Settings, on unless turned off).
+    static var coversFromInternet: Bool { UserDefaults.standard.object(forKey: "coverFromInternet") as? Bool ?? true }
+
+    /// The publisher's cover, from Open Library or Google Books (`Thumbnails.cover`, large), made into the book's
+    /// first page and labelled cover. A photographed cover at the front is replaced, unless it has highlights or
+    /// notes. A cover page with no words is taken to be from the internet already and kept, unless `again`.
+    /// Returns how many pages the old first page moved down (1, or 0 if a cover was replaced), or nil if nothing
+    /// changed (no cover found, no connection, or nothing to do).
+    static func coverFromInternet(isbns: String, book: String?, in url: URL, again: Bool = false) -> Int? {
+        guard let doc = PDFDocument(url: url), !doc.isLocked, doc.pageCount > 0, let top = doc.page(at: 0) else { return nil }
+        var replace = false
+        if PageLabels.marked(top) == BookPages.cover {
+            if top.annotations.contains(where: Marginalia.isMarkup) { return nil }
+            let words = (top.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if words.isEmpty && !again { return nil }
+            replace = true
+        }
+        guard case .found(let data) = Thumbnails.cover(isbns, book: book, large: true),
+              let image = CIImage(data: data), let picture = jpeg(image, quality: 0.92) else { return nil }
+        let photo = PagePhoto(source: url, jpeg: picture, original: picture, lines: [], cropped: true, isbns: [])
+        guard let pdfData = pageData(photo), let single = PDFDocument(data: pdfData), let page = single.page(at: 0) else { return nil }
+        doc.insert(page, at: 0)
+        if let placed = doc.page(at: 0) { PageLabels.set(BookPages.cover, on: placed, photo: true) }
+        keepSummaryOnFirstPage(doc)         // "About this paper" moves onto the new first page
+        if replace { doc.removePage(at: 1) }
+        let fm = FileManager.default
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).pdfsearch-saving")
+        guard withExtendedLifetime(single, { doc.write(to: tmp) }) else { try? fm.removeItem(at: tmp); return nil }
+        do { _ = try fm.replaceItemAt(url, withItemAt: tmp) } catch { try? fm.removeItem(at: tmp); return nil }
+        return replace ? 0 : 1
+    }
+}
+
+extension Library {
+    /// File ▸ Get Cover from the Internet: the open book from photos gets the publisher's cover as page 1.
+    func coverForOpenBook() {
+        guard let path = Viewer.current?.path, !path.isEmpty else { showFlash("Open a book made from photos first."); return }
+        let url = URL(fileURLWithPath: path)
+        guard BookPhotos.isPhotoBook(url) else { showFlash("This only changes books made from photos."); return }
+        let e = bib.entry(forPath: path)
+        let isbns = Thumbnails.isbns(e?.fields["isbn"]) ?? ""
+        let book = e.flatMap { $0.title.isEmpty ? nil : $0.title + "|" + ($0.people.first.map(BibEntry.lastName) ?? "") }
+        guard !isbns.isEmpty || book != nil else { showFlash("This book has no ISBN or title in library.bib to look up.", seconds: 8); return }
+        showFlash("Looking for the cover…", seconds: 40)
+        let before = photoTask
+        photoTask = Task { @MainActor in
+            await before?.value
+            // this PDF may be open: save it and close it, so nothing can write the old copy back over the new one
+            if Viewer.current?.path == path { Viewer.current?.close() } else { Viewer.current?.flushSave() }
+            let moved = await Task.detached(priority: .userInitiated) {
+                BookPhotos.coverFromInternet(isbns: isbns, book: book, in: url, again: true)
+            }.value
+            openPage(path, 0)
+            guard moved != nil else {
+                showFlash("No cover was found at Open Library or Google Books, or there's no connection. Nothing changed.", seconds: 8)
+                return
+            }
+            refresh()
+            showFlash("The publisher's cover is now page 1.", seconds: 6)
+        }
+    }
+
+    /// The cover for books filed from photos: ISBNs and "title|author" for `Thumbnails.cover`.
+    fileprivate static func coverQuery(_ fields: [String: String]) -> (isbns: String, book: String?) {
+        let title = fields["title"] ?? ""
+        let first = (fields["author"] ?? fields["editor"] ?? "").components(separatedBy: " and ").first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        return (Thumbnails.isbns(fields["isbn"]) ?? "", title.isEmpty ? nil : title + "|" + (first.isEmpty ? "" : BibEntry.lastName(first)))
+    }
+}
+
 extension Library {
     static let photoTypes: Set<String> = ["jpg", "jpeg", "heic", "heif", "png", "tif", "tiff"]
     static func isPhoto(_ url: URL) -> Bool { photoTypes.contains(url.pathExtension.lowercased()) }
@@ -11508,6 +11599,19 @@ extension Library {
             guard photos.contains(where: { !$0.passages.isEmpty }), let doc = PDFDocument(url: URL(fileURLWithPath: path)) else { return }
             afterSave(path: path, notes: Marginalia.collect(doc), summary: Marginalia.summary(doc))
         }
+        // the publisher's cover goes in front (Settings); pages to ask about move down with it
+        func publisherCover(_ fields: [String: String], in url: URL, _ done: inout (first: Int, placed: Int, unnumbered: [Int])) async -> String {
+            guard BookPhotos.coversFromInternet else { return "" }
+            let q = Library.coverQuery(fields)
+            guard !q.isbns.isEmpty || q.book != nil else { return "" }
+            showFlash("Getting the book's cover…", seconds: 40)
+            guard let moved = await Task.detached(priority: .userInitiated, operation: {
+                BookPhotos.coverFromInternet(isbns: q.isbns, book: q.book, in: url)
+            }).value else { return "" }
+            done.unnumbered = done.unnumbered.map { $0 + moved }
+            done.first = moved == 0 ? done.first : done.first + moved
+            return " The publisher's cover is page 1."
+        }
         func summary(_ pages: [(photo: PagePhoto, label: String)], placed: Int, _ key: String) -> String {
             let blank = pages.filter { $0.label == BookPages.noNumber }.count
             let note = blank == 0 ? "" : " \(blank) with no readable page number: you'll be asked for \(blank == 1 ? "it" : "them")."
@@ -11531,19 +11635,21 @@ extension Library {
             // this PDF may be open: save it and close it, so nothing can write the old copy back over the new one
             if Viewer.current?.path == own.path { Viewer.current?.close() } else { Viewer.current?.flushSave() }
             let pages = labelled(cover: BookPhotos.hasCover(own))
-            guard let done = await place(pages, in: own) else { return ("Couldn't save the pages to @\(e.key).", false, e.key, nil, []) }
+            guard var done = await place(pages, in: own) else { return ("Couldn't save the pages to @\(e.key).", false, e.key, nil, []) }
+            let got = await publisherCover(e.fields, in: own, &done)
             refresh()
             mirror(own.path)
             openPage(own.path, done.first)
-            return (summary(pages, placed: done.placed, e.key), true, e.key, own.path, done.unnumbered)
+            return (summary(pages, placed: done.placed, e.key) + got, true, e.key, own.path, done.unnumbered)
         case .new(let type, let key, let fields):
             let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString + ".pdf")
             let pages = labelled(cover: false)
-            guard let done = await place(pages, in: tmp) else { return ("Couldn't make a PDF for @\(key).", false, key, nil, []) }
+            guard var done = await place(pages, in: tmp) else { return ("Couldn't make a PDF for @\(key).", false, key, nil, []) }
+            let got = await publisherCover(fields, in: tmp, &done)
             guard addToLibrary(type: type, key: key, fields: fields, file: tmp, move: true) else { return ("Couldn't add @\(key).", false, key, nil, []) }
             let path = Paths.libraryFolder + "/" + key + ".pdf"
             mirror(path)
-            return (summary(pages, placed: done.placed, key), true, key, path, done.unnumbered)
+            return (summary(pages, placed: done.placed, key) + got, true, key, path, done.unnumbered)
         }
     }
 
