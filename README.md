@@ -53,6 +53,7 @@ A small, native Mac app for reading, citing and writing about research PDFs: ful
 - **Search your own notes.** **Search in ▸ My Notes** (⇧⌘F) searches only what you've written: highlighted passages, your notes on them, and paper summaries. Each note is a result; click one to jump to it in the PDF, or right-click → *Copy Quote with Citation* for `“…” [@key, p. 12]`. Ordinary searches also show any of your notes that match.
 - **Pick up where you left off.** **Search in ▸ Recently Edited** (⇧⌘E) lists the papers you've highlighted or written notes in, newest first. **Recently Added** (⇧⌘D) lists what's new in your library.
 - **Your draft's references.** In Writing, the **References** column beside the draft lists every paper it cites with `[@key]`, most cited first, with how often; click one to open it. A key that isn't in `library.bib` shows in orange. Back in Reading, **Search in ▸ Cited in “your draft”** (⇧⌘B) lists those papers, and typing searches just them. Papers you mean to use can go under a `## To Use` heading at the end of the draft.
+- **See the paper as it will print.** **Preview** in the Writing toolbar (⌘3) shows your paper beside you, typeset in a conference template (for example NIME or another ACM-style `acmart` template), and updates it each time the paper saves, keeping your place. Put a template's folder (or its .zip) in `Writing/Templates`. The first heading is the title, headings called Abstract and Keywords fill those parts, the other headings are sections, and `[@key]` citations become its references. It needs a typesetter: MacTeX if you have it, otherwise `brew install tectonic`. Pictures and tables aren't shown yet.
 - **Simple toolbar.** **Reading | Writing** in the middle; **Copy Citation**, **Notes** and **•••** while reading, plus ‹ › while searching. A **README** link under the results (or Help ▸ PDF Search README, ⌘?) explains the workflow on one page. Drag the dividers to resize the results and notes columns.
 - **Big PDFs stay quick.** Highlights are saved in the background, so a 300-page book doesn't stop the window while it's written.
 
@@ -86,6 +87,7 @@ Because you build it yourself, macOS doesn't show the "unverified developer" war
 ├── library.bib     ← your bibliography
 └── …               ← any other folders of PDFs (conference proceedings, course readings…)
 ~/Writing/          ← your notes and drafts (Markdown), next to the Papers folder
+└── Templates/      ← conference templates for Preview, one folder each (optional)
 ```
 
 PDF Search indexes `~/Papers` automatically. Each folder inside it can be searched on its own with the "Search in" menu. You can also drag any other folder into the window.
@@ -124,6 +126,7 @@ PDF Search indexes `~/Papers` automatically. Each folder inside it can be search
 | ⌘R | rescan folders |
 | ⌘0 | zoom to fit |
 | ⌘1 / ⌘2 | Reading / Writing |
+| ⌘3 | the Preview beside your paper in Writing (on or off) |
 | ⌘N | a new note in Writing |
 | ⌘B / ⌘I | bold / italic in Writing |
 | ⌘' | block quote in Writing (on or off) |
@@ -136,6 +139,7 @@ More detail is in **[PDF Search Guide.pdf](dist/PDF%20Search%20Guide.pdf)**. To 
 
 - **Markdown + Pandoc:** write in **Writing** (or any editor), cite with `[@key]`, then export with `pandoc paper.md --citeproc --bibliography ~/Papers/library.bib -o paper.pdf` (or `.docx`). Add `--csl apa.csl` for a specific style. Pandoc exports the whole file, parking lot included, so move or delete the parking lot first.
 - **LaTeX / Overleaf:** upload `library.bib` and cite with `\cite{key}`.
+- **Preview in a template:** **Preview** (⌘3) typesets the paper in the template in `Writing/Templates` as you write, anonymous, as for a submission.
 - **Quotes:** the **Insert** button on a highlight (or right-click a note ▸ *Copy Quote with Citation*) gives `“the passage” [@key, p. 12]`.
 
 ## Repository layout

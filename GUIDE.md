@@ -57,6 +57,7 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 - **Format ▸ Block Quote** (⌘') sets a passage off as a quote. Return carries on a list (`- `, `1. `) or a quote, and an empty line ends it.
 - Quotation marks come out curly as you type; **Format ▸ Make Quotation Marks Curly** (⌥⌘') fixes straight ones. **Format ▸ Writing Font** changes the font.
 - Go to Reading and back and both halves are where you left them.
+- **Preview** in the toolbar (⌘3) shows the paper beside you as it will print, in a conference template from `Writing/Templates` (one folder per template; a .zip dropped there is unpacked). It updates each time the paper saves. Write the title as the first heading, then headings called Abstract and Keywords; every other heading is a section, and `[@key]` citations make the reference list. The line under it gives the page count. Needs MacTeX or Tectonic (`brew install tectonic`).
 
 ---
 

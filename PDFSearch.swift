@@ -20,6 +20,7 @@ struct PDFSearchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var lib = Library.shared
     @AppStorage("writingFont") private var writingFont = "serif"
+    @AppStorage("showPreview") private var showPreview = false
 
     init() {
         // `PDFSearch --selftest` checks the bibliography code and exits (run by build.sh)
@@ -98,6 +99,10 @@ struct PDFSearchApp: App {
                     .keyboardShortcut("1")
                 Button("Writing") { lib.page = .writing }
                     .keyboardShortcut("2")
+                Button(showPreview && lib.page == .writing ? "Hide Preview" : "Show Preview") {
+                    if lib.page != .writing { lib.page = .writing; showPreview = true } else { showPreview.toggle() }
+                }
+                    .keyboardShortcut("3")
                 Divider()
                 Button("Zoom to Fit") { lib.zoomRequest += 1 }
                     .keyboardShortcut("0", modifiers: .command)
@@ -5471,6 +5476,23 @@ enum SelfTest {
             print("SELFTEST writing: \(m.headings.count) \(links) \(WritingMarkup.wordCount(text)) \(cite) \(note) \(WritingMarkup.citation("k", in: "a @sm", at: 2)) \(WritingMarkup.fileName("On: Barad/Cut")) (expect 1 [smith2020a p97, jones2019b, lee2021c] 12 @smi [@k] [@k] On- Barad-Cut)")
         }
         do {
+            let paper = "# A Title & More\n\n# Abstract\nShort *abstract*.\n\n# Keywords\nglitch, CMOS, \n\n# Introduction\n\tFirst 50% [@smith2020a, p. 97].\n- one\n## Detail\nText @lee2021c.\n"
+            let parts = PaperTeX.parts(paper)
+            print("SELFTEST preview tex: \(parts.title) | \(parts.abstract) | \(parts.keywords) | \(parts.cites) | \(parts.body.replacingOccurrences(of: "\n", with: " / ")) (expect A Title \\& More | Short \\emph{abstract}. | glitch, CMOS | true | \\section{Introduction} / First 50\\% \\citep[p.~97]{smith2020a}. /  / \\begin{itemize} / \\item{} one / \\end{itemize} / \\subsection{Detail} / Text \\citet{lee2021c}.)")
+            let pre = PaperTeX.preamble("%\\documentclass[sigconf,anonymous,review]{nimeart}\n\\documentclass[sigconf]{nimeart}\n\\begin{document}\n\\bibliographystyle{ACM-Reference-Format}")
+            print("SELFTEST preview template: \(pre.preamble.split(separator: "\n").last ?? "") \(pre.bibStyle) (expect \\documentclass[sigconf,anonymous]{nimeart} ACM-Reference-Format)")
+            // the real route: the template in Writing/Templates, typeset with the Mac's typesetter (Tectonic fetches its files the first time)
+            let tpls = PaperPreview.findTemplates()
+            if let t = tpls.first {
+                let started = Date()
+                let r = PaperPreview.typeset(paper: paper, template: t, in: NSTemporaryDirectory() + "pdfsearch-preview-selftest")
+                let pages = r.pdf.flatMap { PDFDocument(data: $0) }?.pageCount ?? 0
+                print("SELFTEST preview typeset: engine=\(PaperPreview.Engine.find()?.name ?? "none") templates=\(tpls.map { $0.name }) pages=\(pages) seconds=\(Int(Date().timeIntervalSince(started))) problem=\(r.problem ?? "none") (expect tectonic or latexmk, [NIME], 1 page, problem=none)")
+            } else {
+                print("SELFTEST preview typeset: no template in \(PaperPreview.folder) (expect [NIME])")
+            }
+        }
+        do {
             let p = Library.parse("stores at the mall")
             let widened = Library.widen(parts: Library.parse("Blaser").parts, terms: ["Blaser"], vocab: ["blasser": 1, "blaser": 1, "music": 200])
             print("SELFTEST search little words: \(p.terms) | near: \(widened.parts) \(Library.nearMisses("music", in: ["musik": 1, "music": 200])) (expect [stores, mall] | (\"Blaser\"* OR \"blasser\"*) [])")
@@ -6329,6 +6351,765 @@ struct NoteCard: View {
 }
 
 
+// MARK: - Preview: the paper as it will print, in a conference template (Writing ▸ Preview, ⌘3)
+
+/// A conference template: a folder in Writing/Templates holding a .tex (with \documentclass) and its class files.
+struct PaperTemplate: Identifiable, Equatable {
+    let name: String        // the folder's name in Templates: "NIME"
+    let tex: String         // the template's .tex
+    var dir: String { (tex as NSString).deletingLastPathComponent }
+    var id: String { tex }
+}
+
+/// Typesets the open paper in its template, in the background, each time it's saved; keeps the last good PDF.
+final class PaperPreview: ObservableObject {
+    static let shared = PaperPreview()
+    /// Writing/Templates: one folder per template (a .zip put here is unpacked into one)
+    static var folder: String { Paths.writing + "/Templates" }
+    static var shown: Bool { UserDefaults.standard.bool(forKey: "showPreview") }
+
+    /// the last good PDF, and the note it's of
+    @Published private(set) var pdf: Data?
+    @Published private(set) var pdfPath: String?
+    @Published private(set) var pages = 0
+    @Published private(set) var busy = false
+    /// why the last try didn't work (the PDF showing, if any, is the one before)
+    @Published private(set) var problem: String?
+    @Published private(set) var templates: [PaperTemplate] = []
+    @Published private(set) var templateName = ""
+    @Published var chosen = UserDefaults.standard.string(forKey: "previewTemplate") ?? "" {
+        didSet {
+            guard chosen != oldValue else { return }
+            UserDefaults.standard.set(chosen, forKey: "previewTemplate")
+            last = nil
+            update()
+        }
+    }
+
+    private let queue = DispatchQueue(label: "local.pdfsearch.preview", qos: .userInitiated)
+    private var running = false
+    private var waiting: (paper: String, path: String)?
+    /// what the PDF showing was made from, so an unchanged paper isn't typeset again
+    private var last: String?
+    /// where the preview was when it last went away
+    var place: PreviewPlace?
+
+    /// The paper was opened, saved or shown: typeset it again (after the one being typeset, if any).
+    func update() {
+        guard PaperPreview.shown, Library.shared.page == .writing, let path = Writing.shared.current else { return }
+        let paper = Writing.shared.paperText
+        if running { waiting = (paper, path); return }
+        start(paper, path)
+    }
+
+    private func start(_ paper: String, _ path: String) {
+        running = true
+        let wanted = chosen
+        let bibDate = (try? FileManager.default.attributesOfItem(atPath: Paths.libraryBib))?[.modificationDate] as? Date
+        let stamp = path + "\u{1F}" + wanted + "\u{1F}" + "\(bibDate?.timeIntervalSince1970 ?? 0)" + "\u{1F}" + paper
+        if stamp == last, pdfPath == path, problem == nil { finish(); return }
+        busy = true
+        queue.async {
+            let list = PaperPreview.findTemplates()
+            let t = list.first { $0.name == wanted } ?? list.first
+            let r = t.map { PaperPreview.typeset(paper: paper, template: $0) }
+                ?? (nil, "No template yet. Put a conference template (a folder or .zip with its .tex and .cls files) in \(PaperPreview.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).")
+            let doc = r.pdf.flatMap { PDFDocument(data: $0) }
+            DispatchQueue.main.async {
+                if list != self.templates { self.templates = list }
+                self.templateName = t?.name ?? ""
+                if let d = r.pdf, let doc = doc {
+                    self.pdf = d
+                    self.pdfPath = path
+                    self.pages = doc.pageCount
+                    self.problem = nil
+                    self.last = stamp
+                } else {
+                    if self.pdfPath != path { self.pdf = nil; self.pdfPath = path; self.pages = 0 }
+                    self.problem = r.problem ?? "Couldn't typeset the paper."
+                    self.last = nil
+                }
+                self.finish()
+            }
+        }
+    }
+
+    private func finish() {
+        running = false
+        busy = false
+        if let w = waiting {
+            waiting = nil
+            busy = true
+            start(w.paper, w.path)
+        }
+    }
+
+    // MARK: templates
+
+    /// The templates in Writing/Templates (any .zip there is unpacked into a folder first, then put in the Trash).
+    static func findTemplates() -> [PaperTemplate] {
+        let fm = FileManager.default
+        let root = folder
+        guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+        for n in names where n.lowercased().hasSuffix(".zip") {
+            let zip = root + "/" + n
+            let into = root + "/" + (n as NSString).deletingPathExtension
+            guard !fm.fileExists(atPath: into) else { continue }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            p.arguments = ["-x", "-k", zip, into]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            if (try? p.run()) != nil {
+                p.waitUntilExit()
+                if p.terminationStatus == 0 { try? fm.trashItem(at: URL(fileURLWithPath: zip), resultingItemURL: nil) }
+            }
+        }
+        var out: [PaperTemplate] = []
+        for n in ((try? fm.contentsOfDirectory(atPath: root)) ?? []).sorted() where !n.hasPrefix(".") {
+            let dir = root + "/" + n
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue, let tex = mainTeX(in: dir) else { continue }
+            out.append(PaperTemplate(name: n, tex: tex))
+        }
+        return out
+    }
+
+    /// The template's own .tex in a folder (or a folder inside it, from a zip): one with \documentclass,
+    /// a "paper" one first (NIME's zip also has music and alt.nime ones), then a "template" one, then the shallowest.
+    static func mainTeX(in dir: String) -> String? {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(atPath: dir) else { return nil }
+        var found: [String] = []
+        while let rel = en.nextObject() as? String {
+            if rel.split(separator: "/").count > 3 || rel.hasPrefix("__MACOSX") { continue }
+            guard rel.lowercased().hasSuffix(".tex") else { continue }
+            let path = dir + "/" + rel
+            guard let s = (try? String(contentsOfFile: path, encoding: .utf8)) ?? (try? String(contentsOfFile: path, encoding: .isoLatin1)),
+                  s.hasPrefix("\\documentclass") || s.contains("\n\\documentclass") else { continue }
+            found.append(rel)
+        }
+        func rank(_ r: String) -> (Int, Int, String) {
+            let n = (r as NSString).lastPathComponent.lowercased()
+            return (n.contains("paper") ? 0 : n.contains("template") ? 1 : 2, r.split(separator: "/").count, r)
+        }
+        return found.min { rank($0) < rank($1) }.map { dir + "/" + $0 }
+    }
+
+    // MARK: typesetting
+
+    /// What typesets: MacTeX's latexmk if it's installed, otherwise Tectonic (from Homebrew).
+    enum Engine: Equatable {
+        case latexmk(String), tectonic(String)
+        static func find() -> Engine? {
+            let fm = FileManager.default
+            if fm.isExecutableFile(atPath: "/Library/TeX/texbin/latexmk") { return .latexmk("/Library/TeX/texbin/latexmk") }
+            for p in ["/opt/homebrew/bin/tectonic", "/usr/local/bin/tectonic", NSHomeDirectory() + "/.cargo/bin/tectonic"]
+            where fm.isExecutableFile(atPath: p) { return .tectonic(p) }
+            return nil
+        }
+        var name: String { if case .latexmk = self { return "latexmk" } else { return "tectonic" } }
+    }
+
+    /// ~/Library/Caches/PDF Search/Preview: where the paper is typeset
+    static var workFolder: String {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PDF Search/Preview", isDirectory: true).path
+    }
+
+    /// The paper typeset in the template: the PDF, or why not. Runs the typesetter; call it off the main thread.
+    static func typeset(paper: String, template: PaperTemplate, in work: String = workFolder) -> (pdf: Data?, problem: String?) {
+        guard let engine = Engine.find() else {
+            return (nil, "To show the paper as it will print, PDF Search needs a typesetter. In Terminal, run “brew install tectonic”.")
+        }
+        let fm = FileManager.default
+        do { try fm.createDirectory(atPath: work, withIntermediateDirectories: true) } catch {
+            return (nil, "Couldn't make the folder \(work): \(error.localizedDescription)")
+        }
+        guard let tpl = (try? String(contentsOfFile: template.tex, encoding: .utf8)) ?? (try? String(contentsOfFile: template.tex, encoding: .isoLatin1)) else {
+            return (nil, "Couldn't read the template \(template.tex)")
+        }
+        // the template's own files (its .cls, .bst, .sty …), then library.bib
+        let skip: Set<String> = ["tex", "pdf", "docx", "doc", "md", "txt", "zip", "log", "aux"]
+        for f in (try? fm.contentsOfDirectory(atPath: template.dir)) ?? [] where !f.hasPrefix(".") {
+            let from = template.dir + "/" + f
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: from, isDirectory: &isDir), !isDir.boolValue,
+                  !skip.contains((f as NSString).pathExtension.lowercased()) else { continue }
+            copyIfChanged(from, to: work + "/" + f)
+        }
+        copyIfChanged(Paths.libraryBib, to: work + "/library.bib")
+        let tex = PaperTeX.document(paper: paper, template: tpl, bib: "library")
+        let texPath = work + "/paper.tex", pdfPath = work + "/paper.pdf", outPath = work + "/typesetter.txt"
+        do { try tex.write(toFile: texPath, atomically: true, encoding: .utf8) } catch {
+            return (nil, "Couldn't write \(texPath): \(error.localizedDescription)")
+        }
+        try? fm.removeItem(atPath: pdfPath)
+        fm.createFile(atPath: outPath, contents: nil)
+
+        let p = Process()
+        p.currentDirectoryURL = URL(fileURLWithPath: work, isDirectory: true)
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/Library/TeX/texbin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        p.environment = env
+        switch engine {
+        case .latexmk(let tool):
+            p.executableURL = URL(fileURLWithPath: tool)
+            p.arguments = ["-pdf", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "paper.tex"]
+        case .tectonic(let tool):
+            p.executableURL = URL(fileURLWithPath: tool)
+            p.arguments = ["--keep-logs", "--chatter", "minimal", "paper.tex"]
+        }
+        let out = FileHandle(forWritingAtPath: outPath)
+        p.standardOutput = out ?? FileHandle.nullDevice
+        p.standardError = out ?? FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        do { try p.run() } catch {
+            try? out?.close()
+            return (nil, "Couldn't start \(engine.name): \(error.localizedDescription)")
+        }
+        // Tectonic fetches what the template needs the first time, so allow a few minutes
+        if done.wait(timeout: .now() + 300) == .timedOut {
+            p.terminate()
+            _ = done.wait(timeout: .now() + 5)
+            try? out?.close()
+            return (nil, "Typesetting took more than 5 minutes and was stopped.")
+        }
+        try? out?.close()
+        if p.terminationStatus == 0, let d = fm.contents(atPath: pdfPath), !d.isEmpty { return (d, nil) }
+        let said = ((try? String(contentsOfFile: outPath, encoding: .utf8)) ?? "") + "\n"
+            + ((try? String(contentsOfFile: work + "/paper.log", encoding: .isoLatin1)) ?? "")
+        return (nil, problem(in: said, tex: tex))
+    }
+
+    private static func copyIfChanged(_ from: String, to: String) {
+        let fm = FileManager.default
+        let a = try? fm.attributesOfItem(atPath: from), b = try? fm.attributesOfItem(atPath: to)
+        if let a = a, let b = b, a[.size] as? Int == b[.size] as? Int,
+           a[.modificationDate] as? Date == b[.modificationDate] as? Date { return }
+        try? fm.removeItem(atPath: to)
+        try? fm.copyItem(atPath: from, toPath: to)
+    }
+
+    /// The first error the typesetter gave, in a line: "Undefined control sequence, at: …the words…".
+    static func problem(in said: String, tex: String) -> String {
+        let lines = said.components(separatedBy: .newlines)
+        let texLines = tex.components(separatedBy: "\n")
+        for (i, l) in lines.enumerated() {
+            var msg: String?
+            var lineNo: Int?
+            if l.hasPrefix("! ") {
+                msg = String(l.dropFirst(2))
+            } else if let r = l.range(of: "paper.tex:"), l.hasPrefix("./paper.tex:") || l.contains("error:") {
+                // latexmk -file-line-error: ./paper.tex:57: Undefined control sequence.   tectonic: error: paper.tex:57: …
+                let rest = l[r.upperBound...]
+                let num = rest.prefix { $0.isNumber }
+                lineNo = Int(num)
+                msg = String(rest.dropFirst(num.count)).trimmingCharacters(in: CharacterSet(charactersIn: ": "))
+            } else if l.hasPrefix("error: ") {
+                msg = String(l.dropFirst(7))
+            }
+            guard var m = msg, !m.isEmpty else { continue }
+            if lineNo == nil {
+                for k in lines[(i + 1)..<min(lines.count, i + 8)] where k.hasPrefix("l.") {
+                    lineNo = Int(k.dropFirst(2).prefix { $0.isNumber })
+                    break
+                }
+            }
+            if !m.hasSuffix(".") { m += "." }
+            if let n = lineNo, n >= 1, n <= texLines.count {
+                let at = texLines[n - 1].trimmingCharacters(in: .whitespaces)
+                if !at.isEmpty { m += " At: " + (at.count > 90 ? String(at.prefix(90)) + "…" : at) }
+            }
+            return m
+        }
+        return "The typesetter stopped without saying why. Its report is in \(workFolder.replacingOccurrences(of: NSHomeDirectory(), with: "~"))/typesetter.txt."
+    }
+}
+
+/// The preview beside the paper: the PDF, and a line under it with the template and the page count.
+struct PreviewPane: View {
+    @ObservedObject private var pv = PaperPreview.shared
+    @ObservedObject private var w = Writing.shared
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Color(nsColor: .underPageBackgroundColor)
+                if let d = pv.pdf, pv.pdfPath == w.current, let p = pv.pdfPath {
+                    PreviewPDFView(data: d, path: p)
+                } else if let problem = pv.problem, !pv.busy {
+                    VStack(spacing: 10) {
+                        Text(problem)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if pv.templates.isEmpty {
+                            Button("Show the Templates Folder") {
+                                try? FileManager.default.createDirectory(atPath: PaperPreview.folder, withIntermediateDirectories: true)
+                                NSWorkspace.shared.open(URL(fileURLWithPath: PaperPreview.folder, isDirectory: true))
+                            }
+                        }
+                    }
+                    .padding(24)
+                } else {
+                    Text("Typesetting…").foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            HStack(spacing: 8) {
+                if pv.templates.count > 1 {
+                    Menu(pv.templateName) {
+                        ForEach(pv.templates) { t in Button(t.name) { pv.chosen = t.name } }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("The template the paper is shown in")
+                } else {
+                    Text(pv.templateName)
+                }
+                Spacer()
+                if pv.busy {
+                    Text("Updating…")
+                } else if let problem = pv.problem, pv.pdf != nil, pv.pdfPath == w.current {
+                    Text("Not updated: " + problem)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(problem)
+                } else if pv.pdf != nil, pv.pdfPath == w.current {
+                    Text(pv.pages == 1 ? "1 page" : "\(pv.pages) pages").monospacedDigit()
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+        }
+        .onAppear { pv.update() }
+        .onChange(of: w.current) { _ in pv.update() }
+    }
+}
+
+/// The typeset paper, fitted to the pane's width. A new version keeps the place you were reading.
+struct PreviewPDFView: NSViewRepresentable {
+    let data: Data
+    let path: String
+
+    final class Coordinator { var data: Data?; var path: String? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> PDFView {
+        let v = PDFView()
+        v.autoScales = true
+        v.displayMode = .singlePageContinuous
+        v.displaysPageBreaks = true
+        v.backgroundColor = .underPageBackgroundColor
+        return v
+    }
+
+    func updateNSView(_ v: PDFView, context: Context) {
+        let c = context.coordinator
+        guard c.data != data || c.path != path, let doc = PDFDocument(data: data) else { return }
+        // the place: the page and the point at the top of the view, if it's the same paper
+        // (or, when the pane has just come back, where it was when it went away)
+        var keep: PreviewPlace?
+        if c.path == path { keep = PreviewPDFView.place(of: v, path: path) }
+        else if c.path == nil, let p = PaperPreview.shared.place, p.path == path { keep = p }
+        c.data = data
+        c.path = path
+        v.document = doc
+        guard let k = keep, doc.pageCount > 0, let pg = doc.page(at: min(k.page, doc.pageCount - 1)) else { return }
+        let dest = PDFDestination(page: pg, at: k.point)
+        let go = {
+            if !k.fits { v.autoScales = false; v.scaleFactor = k.scale }
+            v.go(to: dest)
+        }
+        go()
+        for delay in [0.05, 0.3] { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: go) }
+    }
+
+    /// Going away (back to Reading, or the preview hidden): kept, so it comes back at the same place.
+    static func dismantleNSView(_ v: PDFView, coordinator: Coordinator) {
+        if let p = coordinator.path, let place = place(of: v, path: p) { PaperPreview.shared.place = place }
+    }
+
+    static func place(of v: PDFView, path: String) -> PreviewPlace? {
+        guard let doc = v.document, let dest = v.currentDestination, let pg = dest.page else { return nil }
+        return PreviewPlace(path: path, page: doc.index(for: pg), point: dest.point, fits: v.autoScales, scale: v.scaleFactor)
+    }
+}
+
+/// Where the preview was scrolled to, and its zoom.
+struct PreviewPlace {
+    let path: String
+    let page: Int
+    let point: NSPoint
+    let fits: Bool          // fitted to the width (not zoomed by hand)
+    let scale: CGFloat
+}
+
+
+// MARK: - Preview: Markdown to LaTeX (no Apple frameworks; also compiled and tested on Linux)
+
+/// The paper in Writing as a LaTeX file in a conference template (Writing ▸ Preview).
+/// No guessing: the first heading is the title, a heading called Abstract or Keywords fills that part of the
+/// template, every other heading is a section, and [@key] is \citep, @key \citet. Each line is a paragraph,
+/// as Seth writes them (one line per paragraph, a tab at the start). Pictures and tables are left out for now.
+enum PaperTeX {
+    /// The paper's parts, ready for the template.
+    struct Parts: Equatable {
+        var title = ""
+        var abstract = ""
+        var keywords = ""
+        var body = ""
+        var acks = ""
+        var cites = false
+    }
+
+    // MARK: blocks
+
+    private static let headingLine = try! NSRegularExpression(pattern: "^(#{1,6})[ \\t]+(\\S.*?)[ \\t#]*$")
+    private static let itemLine = try! NSRegularExpression(pattern: "^[ \\t]*(?:([-*+])|(\\d{1,9})[.)])[ \\t]+(.*)$")
+    private static let quoteLine = try! NSRegularExpression(pattern: "^ {0,3}>[ \\t]?(.*)$")
+    private static let comment = try! NSRegularExpression(pattern: "<!--[\\s\\S]*?-->")
+
+    private static func match(_ re: NSRegularExpression, _ s: String) -> [String]? {
+        let ns = s as NSString
+        guard let m = re.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return (0..<m.numberOfRanges).map { m.range(at: $0).location == NSNotFound ? "" : ns.substring(with: m.range(at: $0)) }
+    }
+
+    private enum Role { case title, abstract, keywords, acks, references, section(Int) }
+
+    /// What a heading is for, by its words.
+    private static func role(of heading: String) -> Role? {
+        var s = heading.lowercased().trimmingCharacters(in: .whitespaces)
+        while let c = s.last, ":.".contains(c) { s.removeLast() }
+        switch s {
+        case "abstract": return .abstract
+        case "keywords", "key words", "author keywords", "keyword": return .keywords
+        case "acknowledgments", "acknowledgements", "acknowledgment", "acknowledgement": return .acks
+        case "references", "bibliography", "works cited": return .references
+        default: return nil
+        }
+    }
+
+    /// The paper (the top half in Writing, without its parking lot) as the template's parts.
+    static func parts(_ paper: String) -> Parts {
+        var text = paper.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        text = comment.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
+        let lines = text.components(separatedBy: "\n")
+
+        // headings: the first one (before any writing) is the title; the rest map to \section and below
+        var levels: [Int] = []
+        var sawText = false, titleTaken = false
+        for l in lines {
+            if let h = match(headingLine, l) {
+                if !titleTaken && !sawText { titleTaken = true; continue }
+                if role(of: h[2]) == nil { levels.append(h[1].count) }
+            } else if !l.trimmingCharacters(in: .whitespaces).isEmpty { sawText = true }
+        }
+        let top = levels.min() ?? 1
+
+        var p = Parts()
+        var cites = false
+        var where_: Role = .section(0)
+        var abstract: [String] = [], keywords: [String] = [], body: [String] = [], acks: [String] = []
+        func add(_ s: String) {
+            switch where_ {
+            case .abstract: abstract.append(s)
+            case .keywords: keywords.append(s)
+            case .acks: acks.append(s)
+            case .references: break
+            default: body.append(s)
+            }
+        }
+        func inl(_ s: String) -> String { let r = inline(s); if r.cites { cites = true }; return r.tex }
+
+        var list: String?               // "itemize" or "enumerate" while in a list
+        var quote = false
+        var code = false
+        func close() {
+            if let l = list { add("\\end{\(l)}"); list = nil }
+            if quote { add("\\end{quote}"); quote = false }
+        }
+        titleTaken = false
+        sawText = false
+        for raw in lines {
+            if code {
+                if raw.trimmingCharacters(in: .whitespaces).hasPrefix("```") { add("\\end{verbatim}"); code = false }
+                else { add(raw) }
+                continue
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { close(); continue }
+            if trimmed.hasPrefix("```") { close(); add("\\begin{verbatim}"); code = true; sawText = true; continue }
+            if let h = match(headingLine, raw) {
+                close()
+                if !titleTaken && !sawText {
+                    titleTaken = true
+                    p.title = inl(h[2])
+                    continue
+                }
+                if let r = role(of: h[2]) { where_ = r; continue }
+                where_ = .section(0)
+                let depth = h[1].count - top
+                let cmd = ["section", "subsection", "subsubsection"].indices.contains(depth) ? ["section", "subsection", "subsubsection"][depth] : "paragraph"
+                add("\\\(cmd){\(inl(h[2]))}")
+                continue
+            }
+            sawText = true
+            // left out for now: pictures, tables, rules
+            if trimmed.hasPrefix("![") || trimmed.hasPrefix("|") { continue }
+            if trimmed.count >= 3, Set(trimmed.filter { !$0.isWhitespace }).count == 1, "-*_".contains(trimmed.first!) { close(); continue }
+            if let q = match(quoteLine, raw) {
+                if list != nil { add("\\end{\(list!)}"); list = nil }
+                if !quote { add("\\begin{quote}"); quote = true } else { add("") }
+                add(inl(q[1]))
+                continue
+            }
+            if let m = match(itemLine, raw) {
+                if quote { add("\\end{quote}"); quote = false }
+                let kind = m[1].isEmpty ? "enumerate" : "itemize"
+                if list != kind {
+                    if let l = list { add("\\end{\(l)}") }
+                    add("\\begin{\(kind)}")
+                    list = kind
+                }
+                add("\\item{} " + inl(m[3]))
+                continue
+            }
+            close()
+            // one line, one paragraph
+            add(inl(trimmed))
+            add("")
+        }
+        if code { add("\\end{verbatim}") }
+        close()
+
+        func joined(_ a: [String]) -> String {
+            var s = a.joined(separator: "\n")
+            while s.hasSuffix("\n") { s.removeLast() }
+            return s
+        }
+        p.abstract = joined(abstract)
+        // keywords: one per comma, no stray commas at the ends
+        let words = keywords.joined(separator: ", ").components(separatedBy: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        p.keywords = words.joined(separator: ", ")
+        p.body = joined(body)
+        p.acks = joined(acks)
+        p.cites = cites
+        return p
+    }
+
+    // MARK: the template
+
+    /// The template's preamble (everything before \begin{document}), set for an anonymous submission so it needs no
+    /// author details, and the bibliography style it names.
+    static func preamble(_ template: String) -> (preamble: String, bibStyle: String) {
+        let ns = template as NSString
+        let begin = ns.range(of: "\\begin{document}")
+        var pre = begin.location == NSNotFound ? template : ns.substring(to: begin.location)
+        // the \documentclass line that isn't commented out: add "anonymous"
+        let dc = try! NSRegularExpression(pattern: "^([ \\t]*\\\\documentclass)(?:\\[([^\\]]*)\\])?(\\{[^}]*\\})", options: [.anchorsMatchLines])
+        let pns = pre as NSString
+        if let m = dc.firstMatch(in: pre, range: NSRange(location: 0, length: pns.length)) {
+            let opts = m.range(at: 2).location == NSNotFound ? "" : pns.substring(with: m.range(at: 2))
+            var list = opts.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            if !list.contains("anonymous") { list.append("anonymous") }
+            let line = pns.substring(with: m.range(at: 1)) + "[" + list.joined(separator: ",") + "]" + pns.substring(with: m.range(at: 3))
+            pre = pns.replacingCharacters(in: m.range, with: line)
+        }
+        var style = "ACM-Reference-Format"
+        let bs = try! NSRegularExpression(pattern: "^[ \\t]*\\\\bibliographystyle\\{([^}]+)\\}", options: [.anchorsMatchLines])
+        if let m = bs.firstMatch(in: template, range: NSRange(location: 0, length: ns.length)) {
+            style = ns.substring(with: m.range(at: 1))
+        }
+        return (pre, style)
+    }
+
+    /// The whole .tex: the template's preamble, then the paper. `bib` is the bibliography file's name without .bib.
+    static func document(paper: String, template: String, bib: String = "library") -> String {
+        let t = preamble(template)
+        let p = parts(paper)
+        var out = t.preamble
+        if !out.hasSuffix("\n") { out += "\n" }
+        out += "\\begin{document}\n\n"
+        out += "\\title{\(p.title.isEmpty ? "Untitled" : p.title)}\n\n"
+        if !p.abstract.isEmpty { out += "\\begin{abstract}\n\(p.abstract)\n\\end{abstract}\n\n" }
+        if !p.keywords.isEmpty { out += "\\keywords{\(p.keywords)}\n\n" }
+        out += "\\maketitle\n\n"
+        out += p.body + "\n\n"
+        if !p.acks.isEmpty { out += "\\begin{acks}\n\(p.acks)\n\\end{acks}\n\n" }
+        if p.cites { out += "\\bibliographystyle{\(t.bibStyle)}\n\\bibliography{\(bib)}\n\n" }
+        out += "\\end{document}\n"
+        return out
+    }
+
+    // MARK: within a line
+
+    private static let citeKey = "[\\p{L}\\p{N}_](?:[\\p{L}\\p{N}_:.#$%&+?<>~/-]*[\\p{L}\\p{N}_])?"
+    private static let bracket = try! NSRegularExpression(pattern: "\\[\\[@(" + citeKey + ")[^\\]\\n]*\\]\\]|(?<!\\[)\\[([^\\[\\]\\n]*@[^\\[\\]\\n]*)\\](?![\\](])")
+    private static let bare = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_@.])-?@(" + citeKey + ")")
+    private static let keyInBracket = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_@.])-?@(" + citeKey + ")")
+    private static let linkRe = try! NSRegularExpression(pattern: "(?<!!)\\[([^\\[\\]\\n]+)\\]\\(([^()\\s]+)\\)")
+    private static let urlRe = try! NSRegularExpression(pattern: "<(https?://[^>\\s]+)>|(?<![\\w/])(https?://[^\\s<>\\]\\)]*[^\\s<>\\]\\).,;:!?\"'”’])")
+    private static let codeRe = try! NSRegularExpression(pattern: "`([^`\\n]+)`")
+    private static let boldStar = try! NSRegularExpression(pattern: "(?<!\\*)\\*\\*(?![\\s*])(.+?)(?<![\\s*])\\*\\*(?!\\*)")
+    private static let boldLine = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_])__(?![\\s_])(.+?)(?<![\\s_])__(?![\\p{L}\\p{N}_])")
+    private static let italicStar = try! NSRegularExpression(pattern: "(?<!\\*)\\*(?![\\s*])(.+?)(?<![\\s*])\\*(?!\\*)")
+    private static let italicLine = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_])_(?![\\s_])(.+?)(?<![\\s_])_(?![\\p{L}\\p{N}_])")
+    private static let locator = try! NSRegularExpression(pattern: "^(?:pp?\\.|pages?|pg\\.?)\\s*(.+)$", options: [.caseInsensitive])
+
+    // stand-ins while a line is worked on: kept pieces, and emphasis marks
+    private static let markOpen = "\u{E000}", markShut = "\u{E001}"
+    private static let bOpen = "\u{E010}", bShut = "\u{E011}", iOpen = "\u{E012}", iShut = "\u{E013}"
+    private static let backslashStar = "\u{E020}", backslashUnder = "\u{E021}"
+
+    /// LaTeX's special characters, written so they print as themselves.
+    static func escape(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.utf8.count + 8)
+        for c in s {
+            switch c {
+            case "\\": out += "\\textbackslash{}"
+            case "{": out += "\\{"
+            case "}": out += "\\}"
+            case "$": out += "\\$"
+            case "&": out += "\\&"
+            case "%": out += "\\%"
+            case "#": out += "\\#"
+            case "_": out += "\\_"
+            case "~": out += "\\textasciitilde{}"
+            case "^": out += "\\textasciicircum{}"
+            case "\t": out += " "
+            default: out.append(c)
+            }
+        }
+        return out
+    }
+
+    /// A citation's bracket ("see @a, p. 4; @b") as natbib: \citep[see][p.~4]{a}\citep{b}, or \citep{a,b} when plain.
+    private static func citation(_ inside: String) -> String {
+        let parts = inside.components(separatedBy: ";")
+        var plain: [String] = []
+        var out: [String] = []
+        func flush() { if !plain.isEmpty { out.append("\\citep{\(plain.joined(separator: ","))}"); plain = [] } }
+        for part in parts {
+            let ns = part as NSString
+            guard let m = keyInBracket.firstMatch(in: part, range: NSRange(location: 0, length: ns.length)) else {
+                let t = part.trimmingCharacters(in: .whitespaces)
+                if !t.isEmpty { flush(); out.append(escape(t)) }
+                continue
+            }
+            let key = ns.substring(with: m.range(at: 1))
+            let pre = ns.substring(to: m.range.location).trimmingCharacters(in: .whitespaces)
+            var post = ns.substring(from: NSMaxRange(m.range)).trimmingCharacters(in: .whitespaces)
+            while post.hasPrefix(",") { post = String(post.dropFirst()).trimmingCharacters(in: .whitespaces) }
+            if pre.isEmpty && post.isEmpty { plain.append(key); continue }
+            flush()
+            var postTeX = escape(post)
+            if let l = match(locator, post) {
+                let what = post.lowercased().hasPrefix("pp") || post.lowercased().hasPrefix("pages") ? "pp." : "p."
+                postTeX = what + "~" + escape(l[1])
+            }
+            out.append(pre.isEmpty ? "\\citep[\(postTeX)]{\(key)}" : "\\citep[\(escape(pre))][\(postTeX)]{\(key)}")
+        }
+        flush()
+        return out.joined(separator: "; ")
+    }
+
+    /// One line of Markdown as LaTeX, and whether it cites anything.
+    static func inline(_ line: String) -> (tex: String, cites: Bool) {
+        var kept: [String] = []
+        var cites = false
+        func keep(_ tex: String) -> String { kept.append(tex); return markOpen + String(kept.count - 1) + markShut }
+        func replace(_ re: NSRegularExpression, in s: String, _ make: ([String]) -> String) -> String {
+            let ns = s as NSString
+            var out = ""
+            var at = 0
+            for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+                out += ns.substring(with: NSRange(location: at, length: m.range.location - at))
+                let groups = (0..<m.numberOfRanges).map { m.range(at: $0).location == NSNotFound ? "" : ns.substring(with: m.range(at: $0)) }
+                out += make(groups)
+                at = NSMaxRange(m.range)
+            }
+            return out + ns.substring(from: at)
+        }
+        var s = line.replacingOccurrences(of: "\\*", with: backslashStar).replacingOccurrences(of: "\\_", with: backslashUnder)
+        // footnotes: ^[ … ] (brackets inside are allowed)
+        while let r = s.range(of: "^[") {
+            var depth = 0
+            var end: String.Index?
+            var i = s.index(r.lowerBound, offsetBy: 1)
+            while i < s.endIndex {
+                if s[i] == "[" { depth += 1 } else if s[i] == "]" { depth -= 1; if depth == 0 { end = i; break } }
+                i = s.index(after: i)
+            }
+            guard let e = end else { break }
+            let inner = String(s[s.index(r.lowerBound, offsetBy: 2)..<e])
+            let f = inline(inner)
+            if f.cites { cites = true }
+            s.replaceSubrange(r.lowerBound...e, with: keep("\\footnote{\(f.tex)}"))
+        }
+        s = replace(codeRe, in: s) { g in keep("\\texttt{\(escape(g[1]))}") }
+        s = replace(bracket, in: s) { g in
+            let c = g[1].isEmpty ? citation(g[2]) : "\\citep{\(g[1])}"
+            if c.contains("\\cite") { cites = true }
+            return keep(c)
+        }
+        s = replace(linkRe, in: s) { g in keep("\\href{\(urlEscape(g[2]))}{\(inline(g[1]).tex)}") }
+        s = replace(urlRe, in: s) { g in keep("\\url{\(urlEscape(g[1].isEmpty ? g[2] : g[1]))}") }
+        s = replace(bare, in: s) { g in cites = true; return keep("\\citet{\(g[1])}") }
+        s = curly(s)
+        for re in [boldStar, boldLine] { s = replace(re, in: s) { g in bOpen + g[1] + bShut } }
+        for re in [italicStar, italicLine] { s = replace(re, in: s) { g in iOpen + g[1] + iShut } }
+        s = escape(s)
+        s = s.replacingOccurrences(of: bOpen, with: "\\textbf{").replacingOccurrences(of: bShut, with: "}")
+            .replacingOccurrences(of: iOpen, with: "\\emph{").replacingOccurrences(of: iShut, with: "}")
+            .replacingOccurrences(of: backslashStar, with: "*").replacingOccurrences(of: backslashUnder, with: "\\_")
+        return (restore(s, kept), cites)
+    }
+
+    /// Straight quotation marks made curly, as the editor does when typing (an opening one at the start or after
+    /// a space, bracket or dash; a closing one or an apostrophe elsewhere), so LaTeX doesn't print ” for both.
+    private static func curly(_ text: String) -> String {
+        var out = ""
+        var prev: Character?
+        for c in text {
+            var d = c
+            if c == "\"" || c == "'" {
+                let opening = prev.map { $0.isWhitespace || "([{<—–/“‘".contains($0) } ?? true
+                d = c == "\"" ? (opening ? "“" : "”") : (opening ? "‘" : "’")
+            }
+            out.append(d)
+            prev = d
+        }
+        return out
+    }
+
+    /// Kept pieces put back in place of their stand-ins (inside one another too).
+    private static func restore(_ s: String, _ kept: [String]) -> String {
+        var s = s
+        var guardrail = 0
+        while s.contains(markOpen), guardrail < 20 {
+            guardrail += 1
+            for (i, k) in kept.enumerated().reversed() { s = s.replacingOccurrences(of: markOpen + String(i) + markShut, with: k) }
+        }
+        return s
+    }
+
+    /// A web address inside \url or \href: only % # and \ need care there.
+    private static func urlEscape(_ u: String) -> String {
+        u.replacingOccurrences(of: "\\", with: "/").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "#", with: "\\#")
+    }
+}
+
+
 // MARK: - Writing: your notes and drafts, plain Markdown files (the Writing side, ⌘2)
 
 /// The rules of Writing that need no Apple frameworks (also compiled and tested on Linux).
@@ -6821,6 +7602,8 @@ final class Writing: ObservableObject {
                 let v = try? url.resourceValues(forKeys: Set(keys))
                 guard v?.isRegularFile == true, url.path.hasPrefix(base + "/") else { continue }
                 let inside = String(url.path.dropFirst(base.count + 1))
+                // Templates holds conference templates for Preview, not notes
+                if inside.lowercased().hasPrefix("templates/") { continue }
                 let path = root + "/" + inside
                 let rel = (inside as NSString).deletingLastPathComponent
                 list.append(WNote(path: path, title: Writing.title(of: path), folder: rel, modified: v?.contentModificationDate ?? .distantPast))
@@ -6836,6 +7619,7 @@ final class Writing: ObservableObject {
                 shownPaths = [:]
                 objectWillChange.send()
                 updateReferences(now: true)
+                PaperPreview.shared.update()
             }
         }
         if found != nil { runSearch() }
@@ -6875,6 +7659,7 @@ final class Writing: ObservableObject {
         DraftTarget.shared.title = currentTitle
         UserDefaults.standard.set(path, forKey: "writingOpen")
         updateReferences(now: true)
+        PaperPreview.shared.update()
     }
 
     /// Counts the citations in the open draft (a moment after typing stops) and tells the Reading side.
@@ -6971,6 +7756,7 @@ final class Writing: ObservableObject {
             savedText = text
             savedDate = date(of: p)
             status = kept.map { "Saved. The version changed outside PDF Search is kept as “\($0)”" } ?? "Saved"
+            PaperPreview.shared.update()
             if kept != nil { reload() }
             cache[p] = nil
             if found == nil, let i = notes.firstIndex(where: { $0.path == p }) {
@@ -7621,6 +8407,7 @@ struct WritingView: View {
     @ObservedObject private var w = Writing.shared
     @AppStorage("showReferences") private var showReferences = true
     @AppStorage("showParkingLot") private var showParkingLot = true
+    @AppStorage("showPreview") private var showPreview = false
 
     private var folderShown: String { w.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
 
@@ -7649,6 +8436,12 @@ struct WritingView: View {
                     .toggleStyle(.button)
                     .disabled(w.current == nil)
                     .help("Show or hide the papers this draft cites")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: $showPreview) { Text("Preview") }
+                    .toggleStyle(.button)
+                    .disabled(w.current == nil)
+                    .help("Show or hide the paper as it will print, in its conference template (⌘3)")
             }
         }
         .onAppear {
@@ -7717,6 +8510,12 @@ struct WritingView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
+            }
+            .frame(maxWidth: .infinity)
+            if showPreview {
+                Divider()
+                PreviewPane()
+                    .frame(maxWidth: .infinity)
             }
             if showReferences {
                 Divider()
