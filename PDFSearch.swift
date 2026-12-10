@@ -501,6 +501,7 @@ struct ContentView: View {
             if lib.docCount == 0 && lib.progress == nil {
                 emptyState
             } else {
+                ScrollViewReader { proxy in
                 List(lib.results, selection: $selection) { hit in
                     HitRow(hit: hit)
                 }
@@ -550,6 +551,17 @@ struct ContentView: View {
                             .multilineTextAlignment(.center).foregroundStyle(.secondary)
                     }
                 }
+                // 2.22.1: new words → the new results start at the top (the old scroll place was kept)
+                .onChange(of: lib.freshResults) { _ in
+                    DispatchQueue.main.async {
+                        if let first = lib.results.first { proxy.scrollTo(first.id, anchor: .top) }
+                    }
+                }
+                }
+                // 2.22.1: until the results for what's typed arrive, the list on screen is the old one: dim it and
+                // don't let a click open a paper from the last search
+                .opacity(lib.searching ? 0.4 : 1)
+                .disabled(lib.searching)
             }
             Divider()
             statusBar
@@ -597,6 +609,9 @@ struct ContentView: View {
                 Text("Indexing \(p.done) of \(p.total)…")
             } else if let err = lib.errorMessage {
                 Text(err).foregroundStyle(.red)
+            } else if lib.searching {
+                ProgressView().controlSize(.small)
+                Text("Searching…")
             } else if inAdded {
                 Text(lib.results.count == 1 ? "1 paper recently added" : "\(lib.results.count) papers recently added")
             } else if inRecent {
@@ -3419,6 +3434,7 @@ final class Library: ObservableObject {
         didSet {
             guard scope != oldValue else { return }
             UserDefaults.standard.set(scope, forKey: "scope")
+            searching = true
             runSearchNow()
         }
     }
@@ -3428,6 +3444,18 @@ final class Library: ObservableObject {
     private let writeQ = DispatchQueue(label: "pdfsearch.write", qos: .utility)
     private let readQ = DispatchQueue(label: "pdfsearch.read", qos: .userInitiated)
     private var searchGen = 0
+    /// 2.22.1: the newest search asked for, readable on readQ. Each keystroke used to queue a whole search, and they
+    /// ran one after another, so the list showed old results for several seconds after typing stopped (clicks landed
+    /// on papers from the last search). Now a search that has been overtaken is skipped, or stopped mid-query.
+    private let liveLock = NSLock()
+    private var liveGen = 0
+    private func markLive(_ g: Int) { liveLock.lock(); liveGen = g; liveLock.unlock() }
+    private func isLive(_ g: Int) -> Bool { liveLock.lock(); defer { liveLock.unlock() }; return liveGen == g }
+    /// true from a change of the words (or of Search in) until its results are on screen: the list meanwhile is the old one
+    @Published private(set) var searching = false
+    /// bumped when results arrive for other words or another Search in, so the list goes back to the top
+    @Published private(set) var freshResults = 0
+    private var shownFor = ""
 
     private init() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -4196,6 +4224,8 @@ final class Library: ObservableObject {
     private func scheduleSearch() {
         searchGen += 1
         let g = searchGen
+        markLive(g)             // a search still running for the earlier words stops now
+        searching = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             if g == self.searchGen { self.runSearchNow() }
         }
@@ -4204,7 +4234,9 @@ final class Library: ObservableObject {
     func runSearchNow() {
         searchGen += 1
         let g = searchGen
+        markLive(g)
         let q = query
+        let shown = q + "\u{0}" + (self.scope ?? "")
         let myNotes = self.scope == Library.myNotesScope
         let added = self.scope == Library.addedScope
         let recent = self.scope == Library.recentScope || added
@@ -4215,6 +4247,10 @@ final class Library: ObservableObject {
         let wanted: (paths: Set<String>, entries: [(Int, BibEntry)]) = marked ? citedPapers(bib: bib, indexed: indexed) : (paths: Set<String>(), entries: [])
         let counts = Dictionary(cited.map { (BibIndex.norm($0.key), $0.value) }, uniquingKeysWith: +)
         readQ.async {
+            // overtaken while waiting its turn (more typing): don't run it; overtaken while running: SQLite stops it
+            guard self.isLive(g) else { return }
+            self.reader.stopWhen { !self.isLive(g) }
+            defer { self.reader.stopWhen(nil) }
             let (fts, terms0, parts0) = Library.parse(q)
             let empty = q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             // near misses ("Blaser" → also "Blasser"), and what the details of each paper must hold
@@ -4275,7 +4311,7 @@ final class Library: ObservableObject {
                 }
                 DispatchQueue.main.async {
                     guard g == self.searchGen else { return }
-                    self.results = hits
+                    self.publish(hits, for: shown)
                     self.scopedCount = hits.count
                     if self.terms != terms { self.terms = terms }
                 }
@@ -4307,7 +4343,7 @@ final class Library: ObservableObject {
                 }
                 DispatchQueue.main.async {
                     guard g == self.searchGen else { return }
-                    self.results = hits
+                    self.publish(hits, for: shown)
                     self.scopedCount = hits.count
                     if self.terms != terms { self.terms = terms }
                 }
@@ -4318,7 +4354,7 @@ final class Library: ObservableObject {
                                  : (fts.isEmpty ? [] : self.noteHits(fts, tags: Marginalia.tags(in: q), bib: bib, indexed: indexed))
                 DispatchQueue.main.async {
                     guard g == self.searchGen else { return }
-                    self.results = hits
+                    self.publish(hits, for: shown)
                     self.scopedCount = hits.count
                     if self.terms != terms { self.terms = terms }
                 }
@@ -4355,11 +4391,18 @@ final class Library: ObservableObject {
             let n = self.reader.count(scope: scope)
             DispatchQueue.main.async {
                 guard g == self.searchGen else { return }
-                self.results = hits
+                self.publish(hits, for: shown)
                 self.scopedCount = n
                 if self.terms != terms { self.terms = terms }
             }
         }
+    }
+
+    /// New results on screen; back to the top of the list when they're for other words or another Search in.
+    private func publish(_ hits: [Hit], for key: String) {
+        results = hits
+        searching = false
+        if key != shownFor { shownFor = key; freshResults += 1 }
     }
 
     /// Separate words must all be in the PDF, anywhere in it, in any order; the last letters of a word may be
@@ -11719,6 +11762,20 @@ final class DB {
 
     @discardableResult private func exec(_ sql: String) -> Bool {
         sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+    }
+
+    /// While set, a query on this connection stops (SQLITE_INTERRUPT, so `step` returns false) as soon as `check`
+    /// returns true. Searches use it so one overtaken by more typing doesn't run to the end (2.22.1).
+    /// Set and cleared on one queue only (Library's readQ).
+    private var stopCheck: (() -> Bool)?
+    func stopWhen(_ check: (() -> Bool)?) {
+        stopCheck = check
+        guard let db = db else { return }
+        if check == nil { sqlite3_progress_handler(db, 0, nil, nil); return }
+        sqlite3_progress_handler(db, 1000, { ctx in
+            guard let ctx = ctx else { return 0 }
+            return Unmanaged<DB>.fromOpaque(ctx).takeUnretainedValue().stopCheck?() == true ? 1 : 0
+        }, Unmanaged.passUnretained(self).toOpaque())
     }
     private func prepare(_ sql: String, _ args: [Any?] = []) -> Stmt? {
         var s: OpaquePointer?
