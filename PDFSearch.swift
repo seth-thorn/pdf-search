@@ -35,7 +35,7 @@ struct PDFSearchApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("New Note") {
+                Button("New Paper") {
                     lib.page = .writing
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { Writing.shared.newNote() }
                 }
@@ -53,6 +53,7 @@ struct PDFSearchApp: App {
                 Button("Rescan Folders") { lib.refresh() }
                     .keyboardShortcut("r")
                 Button("Set Printed Page Number…") { Viewer.current?.askPageNumber() }
+                Button("Use Printed Page Numbers in All PDFs") { lib.numberAllPDFs(asked: true) }
                 Button("Number Pages Without Numbers…") { lib.askUnnumbered() }
                 Button("Get Cover from the Internet") { lib.coverForOpenBook() }
                 Button("Open Book Photos Folder") { lib.openPhotoInbox() }
@@ -107,6 +108,14 @@ struct PDFSearchApp: App {
                 Button("Zoom to Fit") { lib.zoomRequest += 1 }
                     .keyboardShortcut("0", modifiers: .command)
                 Divider()
+                // 2.25: like a web browser, between the papers you've read, at the page you were on
+                Button("Back") { lib.goInHistory(back: true) }
+                    .keyboardShortcut("[")
+                    .disabled(!lib.canGoBack)
+                Button("Forward") { lib.goInHistory(back: false) }
+                    .keyboardShortcut("]")
+                    .disabled(!lib.canGoForward)
+                Divider()
             }
             CommandGroup(replacing: .textEditing) {
                 Button("Find…") {
@@ -115,6 +124,8 @@ struct PDFSearchApp: App {
                     .keyboardShortcut("f")
                 Button("Search My Notes") { lib.scope = Library.myNotesScope }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
+                Button("Show Recently Viewed") { lib.page = .reading; lib.showRecentlyViewed() }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
                 Button("Show Recently Edited") { lib.scope = Library.recentScope }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 Button("Show Recently Added") { lib.scope = Library.addedScope }
@@ -399,6 +410,7 @@ struct ContentView: View {
         .onChange(of: lib.citeTexRequest) { _ in cite(.latex) }
         .onChange(of: lib.zoomRequest) { _ in viewer.zoomToFit() }
         .onChange(of: lib.readmeRequest) { _ in showReadme = true }
+        .onChange(of: lib.historyRequest) { req in if let req = req { goInHistory(back: req.back) } }
         .sheet(isPresented: $showReadme) { ReadmeCard() }
         .sheet(item: $editing) { e in EditDetailsView(entry: e) { editing = nil } }
         .sheet(item: $lib.pageQuestions) { batch in
@@ -441,6 +453,7 @@ struct ContentView: View {
     // Sidebar: results list + status line
     var searchPrompt: String {
         if inMyNotes { return "Search your notes" }
+        if inViewed { return "Search papers you've looked at" }
         if inRecent { return "Search recently edited papers" }
         if inAdded { return "Search recently added papers" }
         if inCited { return "Search the papers your draft cites" }
@@ -450,6 +463,7 @@ struct ContentView: View {
     var scopeFolder: Folder? { lib.scope.flatMap { s in lib.folders.first { $0.path == s } } }
     var inMyNotes: Bool { lib.scope == Library.myNotesScope }
     var inRecent: Bool { lib.scope == Library.recentScope }
+    var inViewed: Bool { lib.scope == Library.viewedScope }
     var inAdded: Bool { lib.scope == Library.addedScope }
     var inCited: Bool { lib.scope == Library.citedScope }
 
@@ -464,6 +478,7 @@ struct ContentView: View {
             Picker("Search in", selection: $lib.scope) {
                 Text("Everything (\(lib.docCount))").tag(String?.none)
                 Label("My Notes", systemImage: "highlighter").tag(Optional(Library.myNotesScope))
+                Label("Recently Viewed", systemImage: "eye").tag(Optional(Library.viewedScope))
                 Label("Recently Edited", systemImage: "clock").tag(Optional(Library.recentScope))
                 Label("Recently Added", systemImage: "plus.circle").tag(Optional(Library.addedScope))
                 Label(lib.citedTitle.map { "Cited in “\($0)” (\(lib.cited.count))" } ?? "Cited in your draft (open one in Writing)",
@@ -490,7 +505,7 @@ struct ContentView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .disabled(lib.scope == nil || inRecent || inAdded)
+            .disabled(lib.scope == nil || inRecent || inAdded || inViewed)
             .help("Folder options")
         }
         .padding(.horizontal, 10)
@@ -544,6 +559,9 @@ struct ContentView: View {
                         Text(inMyNotes ? "No notes match" : "No matches").foregroundStyle(.secondary)
                     } else if lib.results.isEmpty && inRecent {
                         Text("Nothing yet.\nPapers you highlight or write notes in\nappear here, newest first.")
+                            .multilineTextAlignment(.center).foregroundStyle(.secondary)
+                    } else if lib.results.isEmpty && inViewed {
+                        Text("Nothing yet.\nPapers you open and read for a few seconds\nappear here, newest first.")
                             .multilineTextAlignment(.center).foregroundStyle(.secondary)
                     } else if lib.results.isEmpty && inAdded {
                         Text("Nothing yet.\nPapers and books you add\nappear here, newest first.")
@@ -617,6 +635,8 @@ struct ContentView: View {
             } else if lib.searching {
                 ProgressView().controlSize(.small)
                 Text("Searching…")
+            } else if inViewed {
+                Text(lib.results.count == 1 ? "1 paper you've looked at" : "\(lib.results.count) papers you've looked at")
             } else if inAdded {
                 Text(lib.results.count == 1 ? "1 paper recently added" : "\(lib.results.count) papers recently added")
             } else if inRecent {
@@ -788,6 +808,15 @@ struct ContentView: View {
         }
     }
 
+    /// View ▸ Back (⌘[) / Forward (⌘]): the paper you were reading before (or after), at the page you were on.
+    /// The selected result is let go, so clicking it again opens it.
+    func goInHistory(back: Bool) {
+        lib.page = .reading
+        entryOnly = nil
+        selection = nil
+        if back { viewer.goBack(terms: activeTerms) } else { viewer.goForward(terms: activeTerms) }
+    }
+
     /// the bibliography entry for whatever is on screen
     var currentEntry: BibEntry? {
         if let e = entryOnly { return e }
@@ -938,11 +967,11 @@ struct ReadmeCard: View {
         ("Add book pages",
          "Put photos of book pages in the Book Photos folder (File ▸ Open Book Photos Folder), and PDF Search takes them by itself. They become a searchable PDF of the book, in page order. Add one book at a time, or start each book’s photos with its copyright page. A new book always needs its copyright page."),
         ("Find",
-         "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), Recently Edited (papers you’ve worked on), or the papers your draft cites."),
+         "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), Recently Viewed (papers you’ve read, ⇧⌘R), Recently Edited (papers you’ve worked on), or the papers your draft cites."),
         ("Your references",
          "In Writing, the References column lists every paper your draft cites with [@key], most cited first; click one to open it. Search in ▸ Cited in your draft searches just those papers (⇧⌘B). Papers cited only in the draft’s parking lot are listed under To Use."),
         ("Read",
-         "Click a result. Your search words are marked in orange; ⌘G jumps to the next one."),
+         "Click a result. Your search words are marked in orange; ⌘G jumps to the next one. ⌘[ goes back to the paper you were reading before, at the page you were on, and ⌘] forward again, as in a web browser."),
         ("Highlight",
          "Select a passage and press H, then type your thought in the box on the right. Tick Essential for the few passages that matter most. Add #tags (e.g. #improvisation) to group ideas across papers; click a tag to see them all."),
         ("Your notes stay with the PDF",
@@ -2524,6 +2553,50 @@ final class HighlightingPDFView: PDFView {
     }
 }
 
+/// 2.25: View ▸ Back (⌘[) and Forward (⌘]) between papers, as in a web browser. A place is a paper and the page
+/// you were on (1-based). Only papers you read for a few seconds go on Back (`Viewer.dwellSeconds`). Opening a paper
+/// yourself clears Forward. Plain Swift, so --selftest can check it.
+struct ViewHistory {
+    struct Place: Equatable {
+        let path: String
+        var page: Int
+    }
+    private(set) var back: [Place] = []
+    private(set) var forward: [Place] = []
+    static let limit = 50
+
+    /// You opened another paper (not with Back or Forward). `left`: the paper you left, if you'd read it.
+    mutating func opened(leaving left: Place?) {
+        if let l = left { ViewHistory.push(l, on: &back) }
+        forward.removeAll()
+    }
+
+    /// ⌘[: where to go, or nil. The paper on screen (`here`) goes on Forward.
+    mutating func goBack(from here: Place?) -> Place? {
+        while let last = back.last, last.path == here?.path { back.removeLast() }   // the paper already on screen
+        guard let to = back.popLast() else { return nil }
+        if let h = here { ViewHistory.push(h, on: &forward) }
+        return to
+    }
+
+    /// ⌘]: where to go, or nil. The paper on screen goes back on Back.
+    mutating func goForward(from here: Place?) -> Place? {
+        while let last = forward.last, last.path == here?.path { forward.removeLast() }
+        guard let to = forward.popLast() else { return nil }
+        if let h = here { ViewHistory.push(h, on: &back) }
+        return to
+    }
+
+    func canGoBack(from path: String?) -> Bool { back.contains { $0.path != path } }
+    func canGoForward(from path: String?) -> Bool { forward.contains { $0.path != path } }
+
+    /// the same paper twice in a row is kept once, at its latest page; the oldest go past `limit`
+    private static func push(_ p: Place, on list: inout [Place]) {
+        if list.last?.path == p.path { list[list.count - 1] = p } else { list.append(p) }
+        if list.count > ViewHistory.limit { list.removeFirst(list.count - ViewHistory.limit) }
+    }
+}
+
 final class Viewer: ObservableObject {
     /// the app's one viewer, so menu commands and background work can reach it
     private(set) static weak var current: Viewer?
@@ -2534,7 +2607,7 @@ final class Viewer: ObservableObject {
         v.displaysPageBreaks = true
         return v
     }()
-    @Published private(set) var path: String?
+    @Published private(set) var path: String? { didSet { PrintedPages.setOpen(path) } }
     @Published private(set) var title = "PDF Search"
     @Published private(set) var matchCount = 0
     @Published private(set) var matchIndex = 0
@@ -2575,6 +2648,23 @@ final class Viewer: ObservableObject {
     /// bumped each time a document finishes loading (resets the summary box)
     @Published private(set) var docGen = 0
 
+    // 2.25: papers you've looked at (Search in ▸ Recently Viewed) and Back / Forward between them
+    /// a paper counts as looked at once it has been on screen this long, so arrowing down the results doesn't
+    /// fill Recently Viewed or Back with papers you only passed through
+    static let dwellSeconds = 5.0
+    private var history = ViewHistory()
+    /// the paper on screen has counted as looked at (its page is written down when you leave it)
+    private var counted = false
+    private var dwellWork: DispatchWorkItem?
+    /// the PDF whose pages are in the view (`path` changes first; the PDF follows once loaded)
+    private var loadedPath: String?
+
+    /// the page on screen, 1-based (0: none, or the PDF asked for isn't loaded yet)
+    var pageNumber: Int {
+        guard let p = path, p == loadedPath, let doc = pdfView.document, let page = pdfView.currentPage else { return 0 }
+        return doc.index(for: page) + 1
+    }
+
     init() {
         Viewer.current = self
         let nc = NotificationCenter.default
@@ -2591,6 +2681,7 @@ final class Viewer: ObservableObject {
         })
         observers.append(nc.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
             self?.flushSave()
+            _ = self?.leave(wait: true)      // the page you were on, for Recently Viewed next time
         })
         pdfView.onHighlightAndNote = { [weak self] _, level in self?.highlightAndComment(level) }
         pdfView.onScanSelection = { [weak self] has in
@@ -2989,6 +3080,16 @@ final class Viewer: ObservableObject {
         refreshNotes()
     }
 
+    /// 2.26: printed page numbers found for the open PDF (`numberOpenPDF`), unless it has been numbered meanwhile.
+    func applyPrintedPages(_ labels: [String], path p: String) {
+        guard path == p, let doc = pdfView.document, doc.documentURL?.path == p, doc.pageCount == labels.count,
+              !(0..<doc.pageCount).contains(where: { doc.page(at: $0)?.annotations.contains(where: PageLabels.isMarker) == true })
+        else { return }
+        PrintedPages.apply(labels, to: doc)
+        markUnsaved(after: 0.1)
+        refreshNotes()
+    }
+
     private func applyScale() {
         guard pdfView.document != nil else { return }
         settingScale = true
@@ -3034,7 +3135,9 @@ final class Viewer: ObservableObject {
         applyScale()
     }
 
-    func show(path: String, terms: [String], page: Int, wholeWords: Bool = true, note: NoteTarget? = nil) {
+    /// `fromHistory`: Back or Forward asked for it (`goBack`/`goForward` have already moved the history), so it opens
+    /// at `page` even when search words are marked.
+    func show(path: String, terms: [String], page: Int, wholeWords: Bool = true, note: NoteTarget? = nil, fromHistory: Bool = false) {
         pdfView.undoManager?.removeAllActions(withTarget: self)     // a load makes fresh pages; old undo steps no longer apply
         save(wait: false)
         // a save of this PDF still being written: read the file once it's done, or the new marks would be missing
@@ -3043,9 +3146,15 @@ final class Viewer: ObservableObject {
         let g = gen
         let sameDoc = (path == self.path) && pdfView.document != nil
         let keepPage = sameDoc ? pdfView.currentPage.flatMap { pdfView.document?.index(for: $0) } : nil
+        if path != self.path {
+            // another paper: the one you're leaving goes on Back (if you read it), and Forward is gone, as in a browser
+            let left = leave()
+            if !fromHistory { history.opened(leaving: left) }
+        }
         self.path = path
         self.shownTerms = terms
         self.title = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        publishHistory()
 
         queue.async {
             if saving { Viewer.saveQ.sync {} }
@@ -3088,7 +3197,12 @@ final class Viewer: ObservableObject {
                 self.refreshNotes()
                 self.summary = doc.map(Marginalia.summary) ?? ""
                 self.docGen += 1
-                if let t = note, let doc = doc, !t.isSummary,
+                self.loadedPath = doc == nil ? nil : path
+                if !sameDoc, doc != nil { self.startDwell(path) }
+                if fromHistory, let doc = doc, page > 0 {
+                    // Back / Forward: the page you were on
+                    if let p = doc.page(at: min(page - 1, max(doc.pageCount - 1, 0))) { self.pdfView.go(to: p) }
+                } else if let t = note, let doc = doc, !t.isSummary,
                    let m = self.notes.first(where: { $0.pageIndex == t.page && $0.quote == t.quote && $0.comment == t.comment })
                         ?? self.notes.first(where: { $0.pageIndex == t.page && ($0.quote == t.quote || $0.comment == t.comment) })
                         ?? self.notes.first(where: { $0.pageIndex == t.page }) {
@@ -3112,9 +3226,57 @@ final class Viewer: ObservableObject {
 
     func step(_ delta: Int) { focus(matchIndex + delta) }
 
+    // MARK: papers you've looked at (2.25)
+
+    /// The paper on screen will count as looked at if it's still there in `dwellSeconds`.
+    private func startDwell(_ path: String) {
+        dwellWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self = self, self.path == path, self.loadedPath == path, !self.counted else { return }
+            self.counted = true
+            Library.shared.markViewed(path, page: self.pageNumber)
+        }
+        dwellWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + Viewer.dwellSeconds, execute: w)
+    }
+
+    /// Leaving the paper on screen: if it counted, its page is written down for Recently Viewed, and it's returned
+    /// as the place for Back. `wait`: write it before returning (when the app quits).
+    @discardableResult
+    private func leave(wait: Bool = false) -> ViewHistory.Place? {
+        dwellWork?.cancel()
+        dwellWork = nil
+        guard counted, let p = path else { return nil }
+        counted = false
+        let place = ViewHistory.Place(path: p, page: pageNumber)
+        if place.page > 0 { Library.shared.viewedPage(p, page: place.page, wait: wait) }
+        return place
+    }
+
+    /// ⌘[: the paper you were reading before, at the page you were on.
+    func goBack(terms: [String]) {
+        let here = path.map { ViewHistory.Place(path: $0, page: pageNumber) }
+        guard let to = history.goBack(from: here) else { NSSound.beep(); publishHistory(); return }
+        show(path: to.path, terms: terms, page: to.page, fromHistory: true)
+    }
+
+    /// ⌘]: back to where you were before ⌘[.
+    func goForward(terms: [String]) {
+        let here = path.map { ViewHistory.Place(path: $0, page: pageNumber) }
+        guard let to = history.goForward(from: here) else { NSSound.beep(); publishHistory(); return }
+        show(path: to.path, terms: terms, page: to.page, fromHistory: true)
+    }
+
+    /// greys out View ▸ Back / Forward when there's nowhere to go
+    private func publishHistory() {
+        Library.shared.setHistory(back: history.canGoBack(from: path), forward: history.canGoForward(from: path))
+    }
+
     /// Show nothing (used when a library entry without a PDF is selected).
     func close() {
         flushSave()
+        history.opened(leaving: leave())
+        loadedPath = nil
         gen += 1
         pdfView.highlightedSelections = nil
         pdfView.document = nil
@@ -3130,6 +3292,7 @@ final class Viewer: ObservableObject {
         matchCount = 0
         matchIndex = 0
         title = "PDF Search"
+        publishHistory()
     }
 
     private func focus(_ i: Int) {
@@ -3246,6 +3409,11 @@ struct PageQuestion: Identifiable {
 struct PageQuestions: Identifiable {
     let id = UUID()
     let questions: [PageQuestion]
+}
+
+struct HistoryRequest: Equatable {
+    let back: Bool
+    let n: Int
 }
 
 struct LinkRequest: Equatable {
@@ -3378,6 +3546,8 @@ final class Library: ObservableObject {
     /// the "Search in ▸ Recently Edited" choice: papers you've highlighted or written notes in, newest first
     static let recentScope = "\u{1}recent"
     static let addedScope = "\u{1}added"
+    /// the "Search in ▸ Recently Viewed" choice (2.25): papers you've had open for a few seconds, newest first
+    static let viewedScope = "\u{1}viewed"
     /// the "Search in ▸ Cited in …" choice: the papers the draft open in Writing cites
     static let citedScope = "\u{1}cited"
     /// keys cited in the draft open in Writing, with how often (set by `Writing`)
@@ -3404,6 +3574,11 @@ final class Library: ObservableObject {
     @Published var zoomRequest = 0
     /// bumped by Help ▸ PDF Search README
     @Published var readmeRequest = 0
+    /// View ▸ Back / Forward (2.25): the window goes there (`ContentView.goInHistory`)
+    @Published private(set) var historyRequest: HistoryRequest?
+    /// whether Back / Forward have somewhere to go (set by `Viewer`)
+    @Published private(set) var canGoBack = false
+    @Published private(set) var canGoForward = false
     /// a pdfsearch://open?file=…&page=… link to show
     @Published private(set) var linkRequest: LinkRequest?
     /// Reading or Writing (the switch at the top of the window); kept for next time
@@ -3427,6 +3602,8 @@ final class Library: ObservableObject {
     private var photoTask: Task<Void, Never>?
     /// photos already being worked on, so none is read twice
     private var photoQueued = Set<String>()
+    /// 2.26: the pass that gives every PDF its printed page numbers is running
+    var numberingPages = false
     /// short confirmation shown in the status bar ("Copied [@key]")
     @Published private(set) var flash: String?
     private var flashGen = 0
@@ -3446,6 +3623,8 @@ final class Library: ObservableObject {
 
     private let writer: DB
     private let reader: DB
+    /// index.sqlite
+    private let indexFile: String
     private let writeQ = DispatchQueue(label: "pdfsearch.write", qos: .utility)
     private let readQ = DispatchQueue(label: "pdfsearch.read", qos: .userInitiated)
     private var searchGen = 0
@@ -3467,6 +3646,7 @@ final class Library: ObservableObject {
             .appendingPathComponent("PDF Search", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("index.sqlite").path
+        indexFile = file
         let w = DB(path: file)
         let err = w.setup()
         writer = w
@@ -3479,6 +3659,7 @@ final class Library: ObservableObject {
             }
         }
         refresh()
+        numberPagesOnceAtLaunch()       // 2.26: once per Mac, after the index is up to date
         // pick up edits to library.bib (or new reference .bib files) whenever the app comes to the front
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.reloadBib()
@@ -4107,6 +4288,9 @@ final class Library: ObservableObject {
         }
         let total = todo.count
         DispatchQueue.main.async { self.progress = (0, total) }
+        // 2.26: PDFs new to the index, in a folder you search (not one dropped from elsewhere, which is copied
+        // into Library first), get their printed page numbers before they're read
+        let searched = writer.folders().map { $0.hasSuffix("/") ? $0 : $0 + "/" }
 
         let ops = OperationQueue()
         ops.maxConcurrentOperationCount = max(2, ProcessInfo.processInfo.activeProcessorCount - 2)
@@ -4114,6 +4298,11 @@ final class Library: ObservableObject {
         var done = 0
         for item in todo {
             ops.addOperation {
+                var item = item
+                if known[item.path] == nil, searched.contains(where: { item.path.hasPrefix($0) }), Library.numberNewPDF(item.path),
+                   let a = try? FileManager.default.attributesOfItem(atPath: item.path) {
+                    item = (item.path, (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? item.mtime, (a[.size] as? NSNumber)?.intValue ?? item.size)
+                }
                 let ex = autoreleasepool { Library.extract(URL(fileURLWithPath: item.path)) }
                 lock.lock()
                 self.writer.store(path: item.path, mtime: item.mtime, size: item.size, pages: ex?.pages, notes: ex?.notes ?? [],
@@ -4145,6 +4334,7 @@ final class Library: ObservableObject {
             self.folders = f
             self.indexedPaths = paths
             if let s = self.scope, s != Library.myNotesScope, s != Library.recentScope, s != Library.addedScope, s != Library.citedScope,
+               s != Library.viewedScope,
                !f.contains(where: { $0.path == s }) { self.scope = nil }
         }
     }
@@ -4244,7 +4434,8 @@ final class Library: ObservableObject {
         let shown = q + "\u{0}" + (self.scope ?? "")
         let myNotes = self.scope == Library.myNotesScope
         let added = self.scope == Library.addedScope
-        let recent = self.scope == Library.recentScope || added
+        let viewed = self.scope == Library.viewedScope
+        let recent = self.scope == Library.recentScope || added || viewed
         let marked = self.scope == Library.citedScope
         let scope = (!myNotes && !recent && !marked) ? self.scope : nil
         let bib = self.bib
@@ -4323,12 +4514,16 @@ final class Library: ObservableObject {
                 return
             }
             if recent {
-                // papers you've worked on (or added), newest first; typing searches just those
-                let rec = added ? self.reader.addedFiles() : self.reader.recentFiles()
+                // papers you've worked on (or added, or looked at), newest first; typing searches just those
+                let looked = viewed ? self.reader.viewedFiles() : []
+                let rec: [(id: Int, path: String, time: Double)] = viewed ? looked.map { (id: $0.id, path: $0.path, time: $0.time) }
+                                 : (added ? self.reader.addedFiles() : self.reader.recentFiles())
                 let times = Dictionary(rec.map { ($0.id, $0.time) }, uniquingKeysWith: { a, b in max(a, b) })
+                // Recently Viewed opens each paper at the page you were on
+                let pages = Dictionary(looked.map { ($0.id, $0.page) }, uniquingKeysWith: { a, _ in a })
                 var hits: [Hit]
                 if empty {
-                    hits = rec.map { Hit(id: $0.id, path: $0.path, page: 0, badge: Library.when($0.time), snippet: nil) }
+                    hits = rec.map { Hit(id: $0.id, path: $0.path, page: pages[$0.id] ?? 0, badge: Library.when($0.time), snippet: nil) }
                 } else if fts.isEmpty {
                     hits = []
                 } else {
@@ -5485,7 +5680,18 @@ enum SelfTest {
             let tpls = PaperPreview.findTemplates()
             if let t = tpls.first {
                 let started = Date()
-                let r = PaperPreview.typeset(paper: paper, template: t, in: NSTemporaryDirectory() + "pdfsearch-preview-selftest")
+                // a paper folder with a picture in Figures, placed as a figure
+                let dir = NSTemporaryDirectory() + "pdfsearch-preview-selftest-paper"
+                try? FileManager.default.createDirectory(atPath: dir + "/Figures", withIntermediateDirectories: true)
+                if let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 60, pixelsHigh: 40, bitsPerSample: 8, samplesPerPixel: 4,
+                                              hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: dir + "/Figures/test picture.png"))
+                }
+                let withFigure = paper + "![A test *figure*](<Figures/test picture.png>)\n"
+                let r = PaperPreview.typeset(paper: withFigure, template: t, paperDir: dir, in: NSTemporaryDirectory() + "pdfsearch-preview-selftest")
+                let tex = (try? String(contentsOfFile: NSTemporaryDirectory() + "pdfsearch-preview-selftest/paper.tex", encoding: .utf8)) ?? ""
+                print("SELFTEST figures: \(tex.contains("\\includegraphics[width=\\columnwidth,height=0.4\\textheight,keepaspectratio]{pictures/Figures-test-picture.png}")) \(tex.contains("\\caption{A test \\emph{figure}}")) \(FigureShelf.numbers(in: "a\n![x](Figures/b.png) ![y](Figures/a.png)\n![](Figures/b.png)")) \(Writing.figureMarkdown("my pic.png")) (expect true true [\"b.png\": 1, \"a.png\": 2] in any order, ![Caption](<Figures/my pic.png>))")
                 let pages = r.pdf.flatMap { PDFDocument(data: $0) }?.pageCount ?? 0
                 print("SELFTEST preview typeset: engine=\(PaperPreview.Engine.find()?.name ?? "none") templates=\(tpls.map { $0.name }) pages=\(pages) seconds=\(Int(Date().timeIntervalSince(started))) problem=\(r.problem ?? "none") (expect tectonic or latexmk, [NIME], 1 page, problem=none)")
             } else {
@@ -5505,6 +5711,34 @@ enum SelfTest {
             let second = back.count > 1 ? "\(back[1].type) \(back[1].fields["author"] ?? "-")" : "-"
             print("SELFTEST edit details: \(back.count) \(back.map { $0.key }) \(second) (expect 3 [a, blasser2015stores, c] mastersthesis Blasser, Peter)")
         }
+        do {
+            // 2.25: Back / Forward, and the Recently Viewed table, on a scratch index
+            var h = ViewHistory()
+            func at(_ p: String, _ n: Int) -> ViewHistory.Place { ViewHistory.Place(path: p, page: n) }
+            h.opened(leaving: at("A", 3))                 // read A to p. 3, opened B
+            h.opened(leaving: nil)                        // passed through C without reading it
+            h.opened(leaving: at("D", 7))                 // read D to p. 7, opened E
+            let b1 = h.goBack(from: at("E", 2))           // → D p. 7
+            let b2 = h.goBack(from: at("D", 8))           // → A p. 3
+            let f1 = h.goForward(from: at("A", 4))        // → D p. 8
+            let fwdBefore = h.canGoForward(from: "D")
+            h.opened(leaving: at("D", 9))                 // opening another paper clears Forward
+            func str(_ p: ViewHistory.Place?) -> String { p.map { $0.path + String($0.page) } ?? "-" }
+            let line1 = [str(b1), str(b2), str(f1), String(fwdBefore), String(h.canGoForward(from: "F")), "\(h.back.map { str($0) })"].joined(separator: " ")
+            let file = NSTemporaryDirectory() + "pdfsearch-selftest-viewed.sqlite"
+            for x in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: file + x) }
+            let d = DB(path: file)
+            _ = d.setup()
+            d.store(path: "/x/one.pdf", mtime: 0, size: 1, pages: ["one"])
+            d.store(path: "/x/two.pdf", mtime: 0, size: 1, pages: ["two"])
+            d.store(path: "/x/three.pdf", mtime: 0, size: 1, pages: ["three"])
+            d.markViewed("/x/one.pdf", at: 100, page: 1)
+            d.markViewed("/x/two.pdf", at: 200, page: 2)
+            d.markViewed("/x/one.pdf", at: 300, page: 1)   // opened again: first in the list
+            d.viewedPage("/x/one.pdf", page: 12)          // left it on p. 12
+            let rows = d.viewedFiles().map { "\(($0.path as NSString).lastPathComponent) \($0.page)" }
+            print("SELFTEST viewed: \(line1) | \(rows) (expect D7 A3 D8 true false [\"A4\", \"D9\"] | [\"one.pdf 12\", \"two.pdf 2\"])")
+        }
         // the marker on an ordinary PDF (how page numbers get fixed on existing papers)
         if let doc2 = PDFDocument(data: BookPhotos.pageData(p41) ?? Data()), let only = doc2.page(at: 0) {
             PageLabels.set("177", on: only, photo: false)
@@ -5515,6 +5749,61 @@ enum SelfTest {
             print("SELFTEST page marker: \(back.map { PageLabels.label(of: $0, index: 0) } ?? "-"), markers=\(back?.annotations.filter(PageLabels.isMarker).count ?? -1) (expect 178, 1)")
         }
         webPage()
+        printedPages()
+    }
+
+    /// 2.26: printed page numbers for ordinary PDFs. Reading a page's number, planning the numbers for a whole PDF
+    /// (front matter, a misread footnote number, plates between two runs, a contents page's numbers), then a real
+    /// PDF made here: title and contents pages unnumbered, then printed 1–6 at the foot, with a highlight on p. 3.
+    static func printedPages() {
+        let f = [BookPages.folio(top: ["Informatics 2018 , 5 , 8 2 of 26", "Abstract: A set"], bottom: []),
+                 BookPages.folio(top: ["458 Dylan van der Schyff", "is life?"], bottom: []),
+                 BookPages.folio(top: [], bottom: ["12 Ibid., 46.", "the end of a sentence"]),
+                 BookPages.folio(top: [], bottom: ["66", "gesture mappers linking"]),
+                 BookPages.folio(top: ["CHAPTER ONE 23"], bottom: []),
+                 BookPages.folio(top: ["Page 7"], bottom: [])].map { $0 ?? "-" }
+        print("SELFTEST printed folio: \(f.joined(separator: " ")) (expect 2 458 - 66 23 7)")
+        var b: [String?] = [nil, nil, "191"] + (1...12).map { String($0) }
+        b[9] = "16"
+        let plans = [b, ["1", "2", "3", "4", nil, nil, "5", "6", "7"],
+                     [nil, nil, "248", "249", "250", "251", "252", nil, "x", "xi", "xii", nil, "2", "3", "4", "5", "6", "7", "8", "9"],
+                     [nil, "3", nil, "17", nil, nil, nil, nil]].map { PrintedPages.plan($0)?.map { $0.isEmpty ? "_" : $0 }.joined(separator: ",") ?? "none" }
+        print("SELFTEST printed plan: \(plans.joined(separator: " | ")) (expect _,_,_,1,2,3,4,5,6,7,8,9,10,11,12 | 1,2,3,4,?,?,5,6,7 | ii,iii,iv,v,vi,vii,viii,ix,x,xi,xii,1,2,3,4,5,6,7,8,9 | none)")
+
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pdfsearch-printed-" + UUID().uuidString)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("thesis.pdf")
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else { print("SELFTEST printed pdf: couldn't make a PDF"); return }
+        let font = NSFont(name: "Times-Roman", size: 12) ?? NSFont.systemFont(ofSize: 12)
+        func draw(_ s: String, _ x: CGFloat, _ y: CGFloat) {
+            ctx.textPosition = CGPoint(x: x, y: y)
+            CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [.font: font]) as CFAttributedString), ctx)
+        }
+        for i in 0..<8 {
+            ctx.beginPDFPage(nil)
+            let body = i == 0 ? "Stores at the Mall, a thesis" : i == 1 ? "Table of Contents" : "Chapter text on this page, with words enough to read."
+            for k in 0..<5 { draw(body, 72, 560 - CGFloat(k) * 18) }
+            if i >= 2 { draw(String(i - 1), 300, 40) }
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        if let doc = PDFDocument(url: url), let p = doc.page(at: 4) {
+            let h = PDFAnnotation(bounds: CGRect(x: 72, y: 550, width: 200, height: 14), forType: .highlight, withProperties: nil)
+            h.contents = "kept"
+            p.addAnnotation(h)
+            _ = doc.write(to: url)
+        }
+        let backup = dir.appendingPathComponent("backup")
+        let first = PrintedPages.fix(url, backup: backup)
+        let back = PDFDocument(url: url)
+        let labels = back.map { d in (0..<d.pageCount).map { i in d.page(at: i).map { PageLabels.label(of: $0, index: i) } ?? "-" } } ?? []
+        let kept = back?.page(at: 4)?.annotations.filter { $0.contents == "kept" }.count ?? 0
+        let notes = back.map { Marginalia.collect($0).map { $0.pageLabel } } ?? []
+        let again = PrintedPages.fix(url, backup: backup)
+        let saved = FileManager.default.fileExists(atPath: backup.appendingPathComponent("Elsewhere" + url.path).path)
+        print("SELFTEST printed pdf: \(first) \(labels.map { $0.isEmpty ? "_" : $0 }.joined(separator: ",")) kept=\(kept) notes=\(notes) again=\(again) backup=\(saved) (expect set(pdfPage: 3, label: \"1\") _,_,1,2,3,4,5,6 kept=1 notes=[\"3\"] again=skipped backup=true)")
     }
 
     private static var webLine: String?
@@ -6085,6 +6374,39 @@ extension Library {
     func openLinked(path: String, page: Int) {
         linkRequest = LinkRequest(path: path, page: page, n: (linkRequest?.n ?? 0) + 1)
     }
+
+    // MARK: papers you've looked at (2.25)
+
+    /// View ▸ Back (⌘[) / Forward (⌘])
+    func goInHistory(back: Bool) {
+        historyRequest = HistoryRequest(back: back, n: (historyRequest?.n ?? 0) + 1)
+    }
+
+    func setHistory(back: Bool, forward: Bool) {
+        if canGoBack != back { canGoBack = back }
+        if canGoForward != forward { canGoForward = forward }
+    }
+
+    /// Edit ▸ Show Recently Viewed (⇧⌘R): the list, read afresh even when it's already showing
+    func showRecentlyViewed() {
+        if scope == Library.viewedScope { searching = true; runSearchNow() } else { scope = Library.viewedScope }
+    }
+
+    /// A paper has been open long enough to count as looked at (`Viewer.dwellSeconds`).
+    func markViewed(_ path: String, page: Int) {
+        let now = Date().timeIntervalSince1970
+        writeQ.async { self.writer.markViewed(path, at: now, page: page) }
+    }
+
+    /// The page you were on when you left a paper you'd looked at. `wait`: written before returning (the app quitting).
+    func viewedPage(_ path: String, page: Int, wait: Bool = false) {
+        if wait {
+            // quitting: a connection of its own, so it doesn't wait behind indexing queued on writeQ
+            DB(path: indexFile).viewedPage(path, page: page)
+        } else {
+            writeQ.async { self.writer.viewedPage(path, page: page) }
+        }
+    }
 }
 
 /// Edit Details…: correct a paper's author, title, year and where it was published, in library.bib.
@@ -6406,13 +6728,14 @@ final class PaperPreview: ObservableObject {
         running = true
         let wanted = chosen
         let bibDate = (try? FileManager.default.attributesOfItem(atPath: Paths.libraryBib))?[.modificationDate] as? Date
-        let stamp = path + "\u{1F}" + wanted + "\u{1F}" + "\(bibDate?.timeIntervalSince1970 ?? 0)" + "\u{1F}" + paper
+        let dir = (path as NSString).deletingLastPathComponent
+        let stamp = path + "\u{1F}" + wanted + "\u{1F}" + "\(bibDate?.timeIntervalSince1970 ?? 0)" + "\u{1F}" + PaperPreview.picturesStamp(dir) + "\u{1F}" + paper
         if stamp == last, pdfPath == path, problem == nil { finish(); return }
         busy = true
         queue.async {
             let list = PaperPreview.findTemplates()
             let t = list.first { $0.name == wanted } ?? list.first
-            let r = t.map { PaperPreview.typeset(paper: paper, template: $0) }
+            let r = t.map { PaperPreview.typeset(paper: paper, template: $0, paperDir: dir) }
                 ?? (nil, "No template yet. Put a conference template (a folder or .zip with its .tex and .cls files) in \(PaperPreview.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).")
             let doc = r.pdf.flatMap { PDFDocument(data: $0) }
             DispatchQueue.main.async {
@@ -6432,6 +6755,16 @@ final class PaperPreview: ObservableObject {
                 self.finish()
             }
         }
+    }
+
+    /// The Figures folder's pictures and their dates, so a changed picture is typeset again.
+    static func picturesStamp(_ dir: String) -> String {
+        let f = dir + "/Figures"
+        let fm = FileManager.default
+        return ((try? fm.contentsOfDirectory(atPath: f)) ?? []).sorted().map { n -> String in
+            let d = (try? fm.attributesOfItem(atPath: f + "/" + n))?[.modificationDate] as? Date
+            return n + "@" + String(d?.timeIntervalSince1970 ?? 0)
+        }.joined(separator: "|")
     }
 
     private func finish() {
@@ -6518,7 +6851,8 @@ final class PaperPreview: ObservableObject {
     }
 
     /// The paper typeset in the template: the PDF, or why not. Runs the typesetter; call it off the main thread.
-    static func typeset(paper: String, template: PaperTemplate, in work: String = workFolder) -> (pdf: Data?, problem: String?) {
+    /// `paperDir` is the paper's folder, where its pictures' paths start (Figures/…).
+    static func typeset(paper: String, template: PaperTemplate, paperDir: String?, in work: String = workFolder) -> (pdf: Data?, problem: String?) {
         guard let engine = Engine.find() else {
             return (nil, "To show the paper as it will print, PDF Search needs a typesetter. In Terminal, run “brew install tectonic”.")
         }
@@ -6539,7 +6873,7 @@ final class PaperPreview: ObservableObject {
             copyIfChanged(from, to: work + "/" + f)
         }
         copyIfChanged(Paths.libraryBib, to: work + "/library.bib")
-        let tex = PaperTeX.document(paper: paper, template: tpl, bib: "library")
+        let tex = PaperTeX.document(paper: paper, template: tpl, bib: "library") { picture($0, paperDir: paperDir, work: work) }
         let texPath = work + "/paper.tex", pdfPath = work + "/paper.pdf", outPath = work + "/typesetter.txt"
         do { try tex.write(toFile: texPath, atomically: true, encoding: .utf8) } catch {
             return (nil, "Couldn't write \(texPath): \(error.localizedDescription)")
@@ -6582,6 +6916,44 @@ final class PaperPreview: ObservableObject {
         let said = ((try? String(contentsOfFile: outPath, encoding: .utf8)) ?? "") + "\n"
             + ((try? String(contentsOfFile: work + "/paper.log", encoding: .isoLatin1)) ?? "")
         return (nil, problem(in: said, tex: tex))
+    }
+
+    /// LaTeX reads PNG, JPEG and PDF pictures
+    static let pictureTypes: Set<String> = ["png", "jpg", "jpeg", "pdf"]
+
+    /// A picture copied into the typesetting folder under a name without spaces (other kinds made PNG first).
+    /// The name to give LaTeX, or nil if the file isn't there.
+    static func picture(_ path: String, paperDir: String?, work: String) -> String? {
+        let fm = FileManager.default
+        var tries: [String] = []
+        if path.hasPrefix("/") { tries.append(path) }
+        else if path.hasPrefix("~") { tries.append((path as NSString).expandingTildeInPath) }
+        else if let d = paperDir {
+            tries.append(d + "/" + path)
+            tries.append(d + "/Figures/" + (path as NSString).lastPathComponent)
+        }
+        guard let from = tries.first(where: { fm.fileExists(atPath: $0) }) else { return nil }
+        let ext = (from as NSString).pathExtension.lowercased()
+        let rel = paperDir.map { from.hasPrefix($0 + "/") ? String(from.dropFirst($0.count + 1)) : from } ?? from
+        var base = String((rel as NSString).deletingPathExtension.map { $0.isLetter || $0.isNumber ? $0 : "-" })
+        while base.hasPrefix("-") { base.removeFirst() }
+        if base.isEmpty { base = "picture" }
+        try? fm.createDirectory(atPath: work + "/pictures", withIntermediateDirectories: true)
+        if pictureTypes.contains(ext) {
+            let name = "pictures/" + base + "." + ext
+            copyIfChanged(from, to: work + "/" + name)
+            return name
+        }
+        // HEIC, TIFF, GIF, WebP…: a PNG of it, made again only when the picture changes
+        let name = "pictures/" + base + "-" + ext + ".png"
+        let to = work + "/" + name
+        let a = (try? fm.attributesOfItem(atPath: from))?[.modificationDate] as? Date
+        let b = (try? fm.attributesOfItem(atPath: to))?[.modificationDate] as? Date
+        if let a = a, let b = b, b >= a { return name }
+        guard let img = NSImage(contentsOfFile: from), let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]),
+              (try? png.write(to: URL(fileURLWithPath: to))) != nil else { return nil }
+        return name
     }
 
     private static func copyIfChanged(_ from: String, to: String) {
@@ -6757,7 +7129,8 @@ struct PreviewPlace {
 /// The paper in Writing as a LaTeX file in a conference template (Writing ▸ Preview).
 /// No guessing: the first heading is the title, a heading called Abstract or Keywords fills that part of the
 /// template, every other heading is a section, and [@key] is \citep, @key \citet. Each line is a paragraph,
-/// as Seth writes them (one line per paragraph, a tab at the start). Pictures and tables are left out for now.
+/// as a word processor writes them (one line per paragraph, a tab at the start). A picture, ![Caption](Figures/x.png), is a figure
+/// placed after its paragraph. Tables are left out for now.
 enum PaperTeX {
     /// The paper's parts, ready for the template.
     struct Parts: Equatable {
@@ -6767,6 +7140,7 @@ enum PaperTeX {
         var body = ""
         var acks = ""
         var cites = false
+        var figures = 0
     }
 
     // MARK: blocks
@@ -6798,7 +7172,8 @@ enum PaperTeX {
     }
 
     /// The paper (the top half in Writing, without its parking lot) as the template's parts.
-    static func parts(_ paper: String) -> Parts {
+    /// `figure` gives the name to use for a picture's file in the .tex (nil: it's missing).
+    static func parts(_ paper: String, figure: (String) -> String? = { $0 }) -> Parts {
         var text = paper.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         text = comment.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
         let lines = text.components(separatedBy: "\n")
@@ -6828,6 +7203,20 @@ enum PaperTeX {
             }
         }
         func inl(_ s: String) -> String { let r = inline(s); if r.cites { cites = true }; return r.tex }
+        var figureCount = 0
+        // a line's pictures taken out of it, as figures to put after it
+        func pictures(_ s: String) -> (rest: String, figures: [String]) {
+            let found = PaperTeX.pictures(in: s)
+            guard !found.isEmpty else { return (s, []) }
+            var rest = s as NSString
+            for f in found.reversed() { rest = rest.replacingCharacters(in: f.range, with: "") as NSString }
+            let figs = found.map { f -> String in
+                figureCount += 1
+                return figureTeX(caption: f.caption, file: figure(f.path), path: f.path, inl: inl)
+            }
+            return ((rest as String).trimmingCharacters(in: .whitespaces), figs)
+        }
+
 
         var list: String?               // "itemize" or "enumerate" while in a list
         var quote = false
@@ -6863,12 +7252,14 @@ enum PaperTeX {
             }
             sawText = true
             // left out for now: pictures, tables, rules
-            if trimmed.hasPrefix("![") || trimmed.hasPrefix("|") { continue }
+            if trimmed.hasPrefix("|") { continue }
             if trimmed.count >= 3, Set(trimmed.filter { !$0.isWhitespace }).count == 1, "-*_".contains(trimmed.first!) { close(); continue }
             if let q = match(quoteLine, raw) {
                 if list != nil { add("\\end{\(list!)}"); list = nil }
                 if !quote { add("\\begin{quote}"); quote = true } else { add("") }
-                add(inl(q[1]))
+                let pic = pictures(q[1])
+                add(inl(pic.rest))
+                pic.figures.forEach(add)
                 continue
             }
             if let m = match(itemLine, raw) {
@@ -6879,13 +7270,16 @@ enum PaperTeX {
                     add("\\begin{\(kind)}")
                     list = kind
                 }
-                add("\\item{} " + inl(m[3]))
+                let pic = pictures(m[3])
+                add("\\item{} " + inl(pic.rest))
+                pic.figures.forEach(add)
                 continue
             }
             close()
-            // one line, one paragraph
-            add(inl(trimmed))
-            add("")
+            // one line, one paragraph (its pictures after it)
+            let pic = pictures(trimmed)
+            if !pic.rest.isEmpty { add(inl(pic.rest)); add("") }
+            for f in pic.figures { add(f); add("") }
         }
         if code { add("\\end{verbatim}") }
         close()
@@ -6903,6 +7297,7 @@ enum PaperTeX {
         p.body = joined(body)
         p.acks = joined(acks)
         p.cites = cites
+        p.figures = figureCount
         return p
     }
 
@@ -6933,11 +7328,15 @@ enum PaperTeX {
     }
 
     /// The whole .tex: the template's preamble, then the paper. `bib` is the bibliography file's name without .bib.
-    static func document(paper: String, template: String, bib: String = "library") -> String {
+    static func document(paper: String, template: String, bib: String = "library", figure: (String) -> String? = { $0 }) -> String {
         let t = preamble(template)
-        let p = parts(paper)
+        let p = parts(paper, figure: figure)
         var out = t.preamble
         if !out.hasSuffix("\n") { out += "\n" }
+        if p.figures > 0 {
+            // pictures: graphicx (acmart has it already), and acmart's \Description for templates without it
+            out += "\\usepackage{graphicx}\n\\providecommand\\Description[2][]{}\n"
+        }
         out += "\\begin{document}\n\n"
         out += "\\title{\(p.title.isEmpty ? "Untitled" : p.title)}\n\n"
         if !p.abstract.isEmpty { out += "\\begin{abstract}\n\(p.abstract)\n\\end{abstract}\n\n" }
@@ -6947,6 +7346,49 @@ enum PaperTeX {
         if !p.acks.isEmpty { out += "\\begin{acks}\n\(p.acks)\n\\end{acks}\n\n" }
         if p.cites { out += "\\bibliographystyle{\(t.bibStyle)}\n\\bibliography{\(bib)}\n\n" }
         out += "\\end{document}\n"
+        return out
+    }
+
+    // MARK: pictures
+
+    /// ![caption](path), ![caption](<path with spaces>), ![caption](path "title"), and Obsidian's ![[file]].
+    private static let pictureRe = try! NSRegularExpression(
+        pattern: "!\\[((?:[^\\[\\]\\n]|\\[[^\\[\\]\\n]*\\])*)\\]\\((?:<([^>\\n]+)>|([^()\\s]+))(?:\\s+\"[^\"\\n]*\")?\\)|!\\[\\[([^\\[\\]|\\n]+)(?:\\|[^\\]\\n]*)?\\]\\]")
+
+    struct Picture: Equatable {
+        let range: NSRange
+        let caption: String
+        let path: String
+    }
+
+    /// The pictures in a line, in order.
+    static func pictures(in line: String) -> [Picture] {
+        let ns = line as NSString
+        return pictureRe.matches(in: line, range: NSRange(location: 0, length: ns.length)).map { m in
+            func g(_ i: Int) -> String { m.range(at: i).location == NSNotFound ? "" : ns.substring(with: m.range(at: i)) }
+            let wiki = g(4)
+            var path = wiki.isEmpty ? (g(2).isEmpty ? g(3) : g(2)) : wiki.trimmingCharacters(in: .whitespaces)
+            path = path.removingPercentEncoding ?? path
+            return Picture(range: m.range, caption: wiki.isEmpty ? g(1) : "", path: path)
+        }
+    }
+
+    /// A picture as a figure: as wide as the column (never taller than 40% of the page), its caption under it.
+    /// `file` is the name LaTeX finds it by; nil when the picture's file isn't there.
+    private static func figureTeX(caption: String, file: String?, path: String, inl: (String) -> String) -> String {
+        var out = "\\begin{figure}[tbp]\n\\centering\n"
+        if let f = file {
+            out += "\\includegraphics[width=\\columnwidth,height=0.4\\textheight,keepaspectratio]{\(f)}\n"
+        } else {
+            out += "\\fbox{\\parbox{0.9\\columnwidth}{\\centering\\vspace{2em}Picture not found: \\texttt{\(escape(path))}\\vspace{2em}}}\n"
+        }
+        let cap = caption.trimmingCharacters(in: .whitespaces)
+        if !cap.isEmpty { out += "\\caption{\(inl(cap))}\n" }
+        // for screen readers (ACM asks for it): the caption as plain words
+        var plain = bracket.stringByReplacingMatches(in: cap, range: NSRange(location: 0, length: (cap as NSString).length), withTemplate: "")
+        plain = plain.replacingOccurrences(of: "*", with: "").replacingOccurrences(of: "`", with: "").trimmingCharacters(in: .whitespaces)
+        out += "\\Description{\(escape(plain.isEmpty ? "A figure." : plain))}\n"
+        out += "\\end{figure}"
         return out
     }
 
@@ -7106,6 +7548,367 @@ enum PaperTeX {
     /// A web address inside \url or \href: only % # and \ need care there.
     private static func urlEscape(_ u: String) -> String {
         u.replacingOccurrences(of: "\\", with: "/").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "#", with: "\\#")
+    }
+}
+
+
+// MARK: - Figures: each paper is a folder with a Figures folder in it (Writing ▸ Figures, beside References)
+
+extension Writing {
+    /// Is the note a paper in its own folder (Writing/<title>/<title>.md)?
+    static func isPaperFolder(_ path: String) -> Bool {
+        let dir = (path as NSString).deletingLastPathComponent
+        return (dir as NSString).lastPathComponent == title(of: path)
+            && (dir as NSString).standardizingPath != (shared.folder as NSString).standardizingPath
+    }
+
+    /// The open paper's Figures folder; nil if no paper is open or it isn't in its own folder.
+    var figuresFolder: String? {
+        guard let p = current, Writing.isPaperFolder(p) else { return nil }
+        return (p as NSString).deletingLastPathComponent + "/Figures"
+    }
+
+    /// The line that places a picture from the Figures folder: ![Caption](Figures/name.png).
+    static func figureMarkdown(_ name: String) -> String {
+        let rel = "Figures/" + name
+        return "![Caption](" + (rel.contains(" ") ? "<" + rel + ">" : rel) + ")"
+    }
+
+    /// Double-click on a figure: placed on its own line after the paragraph the cursor is in, "Caption" selected to type over.
+    func insertFigure(_ name: String) {
+        guard let p = current, let tv = paperEditor, tv.window != nil, shownPaths[.paper] == p else { NSSound.beep(); return }
+        tv.insertFigure(Writing.figureMarkdown(name))
+    }
+
+    /// Moves a file or folder, also when only its capitals change (the disk ignores case).
+    static func move(_ a: String, to b: String) throws {
+        guard a != b else { return }
+        let fm = FileManager.default
+        if a.lowercased() == b.lowercased() {
+            let temp = (a as NSString).deletingLastPathComponent + "/.renaming-\(UUID().uuidString)"
+            try fm.moveItem(atPath: a, toPath: temp)
+            try fm.moveItem(atPath: temp, toPath: b)
+        } else {
+            guard !fm.fileExists(atPath: b) else {
+                throw NSError(domain: "PDFSearch", code: 1, userInfo: [NSLocalizedDescriptionKey: "There's already something called “\((b as NSString).lastPathComponent)” there."])
+            }
+            try fm.moveItem(atPath: a, toPath: b)
+        }
+    }
+
+    /// A note that's a loose file (from before 2.24, or put in the Writing folder by hand): into a folder of its own,
+    /// with a Figures folder beside it.
+    func makeFolder() {
+        guard let p = current, !Writing.isPaperFolder(p) else { return }
+        flush()
+        let t = Writing.title(of: p)
+        let dir = (p as NSString).deletingLastPathComponent + "/" + t
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: dir) else {
+            NSSound.beep()
+            status = "There's already a folder called “\(t)” beside this note"
+            return
+        }
+        let new = dir + "/" + t + ".md"
+        do {
+            try fm.createDirectory(atPath: dir + "/Figures", withIntermediateDirectories: true)
+            try fm.moveItem(atPath: p, toPath: new)
+        } catch {
+            NSSound.beep()
+            status = "Couldn't make a folder for “\(t)”: \(error.localizedDescription)"
+            return
+        }
+        moved(from: p, to: new)
+        status = "“\(t)” is now in its own folder, with a Figures folder"
+    }
+}
+
+extension WritingTextView {
+    /// A figure line put in after the line the cursor is on, with "Caption" selected.
+    func insertFigure(_ line: String) {
+        let ns = string as NSString
+        let cursor = min(NSMaxRange(selectedRange()), ns.length)
+        let lineRange = ns.lineRange(for: NSRange(location: cursor, length: 0))
+        let at = NSMaxRange(lineRange)
+        let endsWithBreak = at > 0 && [10, 13].contains(ns.character(at: at - 1))
+        let piece = endsWithBreak ? line + "\n" : (ns.length == 0 ? line : "\n" + line)
+        let r = NSRange(location: at, length: 0)
+        guard shouldChangeText(in: r, replacementString: piece) else { return }
+        replaceCharacters(in: r, with: piece)
+        didChangeText()
+        let start = at + (piece.hasPrefix("\n") ? 1 : 0) + 2
+        let caption = NSRange(location: start, length: ("Caption" as NSString).length)
+        window?.makeFirstResponder(self)
+        setSelectedRange(caption)
+        scrollRangeToVisible(caption)
+    }
+}
+
+/// The open paper's Figures folder: its pictures, with small pictures of each for the column.
+final class FigureShelf: ObservableObject {
+    static let shared = FigureShelf()
+
+    struct Item: Identifiable, Equatable {
+        let path: String
+        let modified: Date
+        var name: String { (path as NSString).lastPathComponent }
+        var id: String { path }
+    }
+
+    @Published private(set) var items: [Item] = []
+    @Published private(set) var thumbs: [String: NSImage] = [:]
+    private var thumbDates: [String: Date] = [:]
+    private(set) var dir: String?
+    private let queue = DispatchQueue(label: "local.pdfsearch.figures", qos: .userInitiated)
+
+    static let kinds: Set<String> = ["png", "jpg", "jpeg", "pdf", "gif", "tif", "tiff", "heic", "heif", "webp", "bmp", "svg"]
+
+    private init() {
+        // pictures put in the folder from Finder show when you come back to PDF Search
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.dir != nil else { return }
+            self.load(self.dir)
+        }
+    }
+
+    /// Reads the folder (nil: no paper open, or it isn't in its own folder).
+    func load(_ folder: String?) {
+        if folder != dir { items = []; dir = folder }
+        guard let d = folder else { return }
+        queue.async {
+            let fm = FileManager.default
+            let list = ((try? fm.contentsOfDirectory(atPath: d)) ?? [])
+                .filter { !$0.hasPrefix(".") && FigureShelf.kinds.contains(($0 as NSString).pathExtension.lowercased()) }
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                .map { n -> Item in
+                    let p = d + "/" + n
+                    return Item(path: p, modified: ((try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date) ?? .distantPast)
+                }
+            DispatchQueue.main.async {
+                guard self.dir == d else { return }
+                if list != self.items { self.items = list }
+                for it in list where self.thumbDates[it.path] != it.modified { self.makeThumb(it) }
+            }
+        }
+    }
+
+    private func makeThumb(_ it: Item) {
+        thumbDates[it.path] = it.modified
+        queue.async {
+            let img = FigureShelf.thumbnail(it.path)
+            DispatchQueue.main.async { if let img = img { self.thumbs[it.path] = img } }
+        }
+    }
+
+    /// A small picture of a figure (PDFs and SVGs drawn by AppKit, everything else by ImageIO, turned the right way).
+    static func thumbnail(_ path: String) -> NSImage? {
+        let ext = (path as NSString).pathExtension.lowercased()
+        if ext != "pdf" && ext != "svg", let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) {
+            let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                         kCGImageSourceThumbnailMaxPixelSize: 520,
+                                         kCGImageSourceCreateThumbnailWithTransform: true]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+        }
+        return NSImage(contentsOfFile: path)
+    }
+
+    /// Pictures dropped on the column: copied into the Figures folder, named without spaces (a number added if taken).
+    func add(_ urls: [URL]) {
+        guard let d = dir else { NSSound.beep(); return }
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: d, withIntermediateDirectories: true)
+        var skipped = 0
+        for u in urls where u.isFileURL {
+            let ext = u.pathExtension.lowercased()
+            guard FigureShelf.kinds.contains(ext) else { skipped += 1; continue }
+            guard (u.deletingLastPathComponent().path as NSString).standardizingPath != (d as NSString).standardizingPath else { continue }
+            var base = String(u.deletingPathExtension().lastPathComponent.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "-" })
+            while base.hasPrefix("-") { base.removeFirst() }
+            if base.isEmpty { base = "figure" }
+            var to = d + "/" + base + "." + ext, n = 2
+            while fm.fileExists(atPath: to) { to = d + "/\(base)-\(n)." + ext; n += 1 }
+            do { try fm.copyItem(atPath: u.path, toPath: to) } catch { skipped += 1 }
+        }
+        if skipped > 0 { NSSound.beep() }
+        load(d)
+        PaperPreview.shared.update()
+    }
+
+    func trash(_ it: Item) {
+        do { try FileManager.default.trashItem(at: URL(fileURLWithPath: it.path), resultingItemURL: nil) } catch { NSSound.beep(); return }
+        thumbs[it.path] = nil
+        thumbDates[it.path] = nil
+        load(dir)
+        PaperPreview.shared.update()
+    }
+
+    /// Which figure number each picture is in the paper (by file name, in the order they appear).
+    static func numbers(in paper: String) -> [String: Int] {
+        var out: [String: Int] = [:]
+        for line in paper.components(separatedBy: "\n") where line.contains("![") {
+            for p in PaperTeX.pictures(in: line) {
+                let k = (p.path as NSString).lastPathComponent.lowercased()
+                if out[k] == nil { out[k] = out.count + 1 }
+            }
+        }
+        return out
+    }
+}
+
+/// The right-hand column in Writing: References or Figures (the switch at its top).
+struct SideColumn: View {
+    @ObservedObject private var w = Writing.shared
+    @AppStorage("sideColumn") private var tab = "references"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Picker("", selection: $tab) {
+                    Text("References").tag("references")
+                    Text("Figures").tag("figures")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Spacer()
+                if tab != "figures" {
+                    Text("\(w.references.filter { !$0.toUse }.count)").foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            Divider()
+            if tab == "figures" { FiguresColumn() } else { ReferencesColumn() }
+        }
+        .frame(width: 270)
+    }
+}
+
+/// The open paper's figures: drop pictures here; drag one into the paper (or double-click it) to place it with a caption.
+struct FiguresColumn: View {
+    @ObservedObject private var w = Writing.shared
+    @ObservedObject private var shelf = FigureShelf.shared
+    @State private var targeted = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let folder = w.figuresFolder {
+                let numbers = FigureShelf.numbers(in: w.paperText)
+                let sorted = shelf.items.sorted { a, b in
+                    let x = numbers[a.name.lowercased()], y = numbers[b.name.lowercased()]
+                    switch (x, y) {
+                    case let (x?, y?): return x < y
+                    case (_?, nil): return true
+                    case (nil, _?): return false
+                    default: return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                    }
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        ForEach(sorted) { it in FigureCell(item: it, number: numbers[it.name.lowercased()]) }
+                    }
+                    .padding(12)
+                }
+                .overlay {
+                    if shelf.items.isEmpty {
+                        Text("Drop pictures here.\n\nThen drag one into your paper, or double-click it, to place it with a caption.")
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                            .padding(20)
+                            .allowsHitTesting(false)
+                    }
+                }
+                Divider()
+                Button {
+                    try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(URL(fileURLWithPath: folder, isDirectory: true))
+                } label: {
+                    Text("Figures folder").lineLimit(1)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+                .help("The pictures are files in this paper's Figures folder. Click to show it in Finder.")
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else if w.current != nil {
+                VStack(spacing: 12) {
+                    Text("Figures are kept in a folder beside the paper. This note isn't in a folder of its own yet.")
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Make a Folder for This Paper") { w.makeFolder() }
+                }
+                .padding(16)
+                Spacer()
+            } else {
+                Spacer()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onDrop(of: [UTType.fileURL], isTargeted: $targeted) { providers in
+            guard w.figuresFolder != nil else { return false }
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var urls: [URL] = []
+            for p in providers {
+                group.enter()
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    if let url = url { lock.lock(); urls.append(url); lock.unlock() }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) { shelf.add(urls) }
+            return true
+        }
+        .overlay {
+            if targeted {
+                RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 3).padding(2).allowsHitTesting(false)
+            }
+        }
+        .onAppear { shelf.load(w.figuresFolder) }
+        .onChange(of: w.current) { _ in shelf.load(w.figuresFolder) }
+    }
+}
+
+struct FigureCell: View {
+    let item: FigureShelf.Item
+    let number: Int?
+    @ObservedObject private var shelf = FigureShelf.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor))
+                if let img = shelf.thumbs[item.path] {
+                    Image(nsImage: img).resizable().scaledToFit().padding(4)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 130)
+            .opacity(number == nil ? 0.75 : 1)
+            HStack(spacing: 6) {
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                Text(number.map { "Figure \($0)" } ?? "Not placed").foregroundStyle(.secondary)
+            }
+            .font(.caption)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { Writing.shared.insertFigure(item.name) }
+        .onDrag { NSItemProvider(object: Writing.figureMarkdown(item.name) as NSString) }
+        .contextMenu {
+            Button("Place in Paper") { Writing.shared.insertFigure(item.name) }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)]) }
+            Divider()
+            Button("Move to Trash") { shelf.trash(item) }
+        }
+        .help(number == nil ? "Drag into your paper, or double-click, to place it with a caption"
+              : "Figure \(number!) in the paper. Drag or double-click to place it again.")
     }
 }
 
@@ -7604,6 +8407,8 @@ final class Writing: ObservableObject {
                 let inside = String(url.path.dropFirst(base.count + 1))
                 // Templates holds conference templates for Preview, not notes
                 if inside.lowercased().hasPrefix("templates/") { continue }
+                // a paper's Figures folder holds its pictures
+                if inside.lowercased().contains("/figures/") || inside.lowercased().hasPrefix("figures/") { continue }
                 let path = root + "/" + inside
                 let rel = (inside as NSString).deletingLastPathComponent
                 list.append(WNote(path: path, title: Writing.title(of: path), folder: rel, modified: v?.contentModificationDate ?? .distantPast))
@@ -7627,8 +8432,15 @@ final class Writing: ObservableObject {
 
     /// The note open last time, when the window opens again.
     func reopenLast() {
-        guard current == nil, let p = UserDefaults.standard.string(forKey: "writingOpen"),
-              p.hasPrefix(folder + "/"), FileManager.default.fileExists(atPath: p) else { return }
+        guard current == nil, var p = UserDefaults.standard.string(forKey: "writingOpen"), p.hasPrefix(folder + "/") else { return }
+        if !FileManager.default.fileExists(atPath: p) {
+            // moved into a folder of its own (2.24): Writing/<title>/<title>.md
+            let t = Writing.title(of: p)
+            let inFolder = (p as NSString).deletingLastPathComponent + "/" + t + "/" + t + ".md"
+            guard FileManager.default.fileExists(atPath: inFolder) else { return }
+            if let f = splits[p] { setSplit(f, for: inFolder, save: true) }
+            p = inFolder
+        }
         open(p)
     }
 
@@ -7773,8 +8585,12 @@ final class Writing: ObservableObject {
     // MARK: new, rename, trash
 
     func newNote() {
-        let here = current.map { ($0 as NSString).deletingLastPathComponent } ?? folder
-        guard let title = ask("New note", info: "Its title is also its file name, in \(here.replacingOccurrences(of: NSHomeDirectory(), with: "~")).",
+        // beside the open paper's folder (not inside it)
+        let here = current.map { p -> String in
+            let d = (p as NSString).deletingLastPathComponent
+            return Writing.isPaperFolder(p) ? (d as NSString).deletingLastPathComponent : d
+        } ?? folder
+        guard let title = ask("New paper", info: "PDF Search makes a folder with this title in \(here.replacingOccurrences(of: NSHomeDirectory(), with: "~")), holding the paper (a Markdown file of the same name) and a Figures folder for its pictures.",
                               value: "", button: "Create") else { return }
         create(title, in: here)
     }
@@ -7788,10 +8604,18 @@ final class Writing: ObservableObject {
             tell("Couldn't make the folder \(dir)", error.localizedDescription)
             return nil
         }
+        // a folder for the paper: Writing/<title>/<title>.md and Writing/<title>/Figures
         let base = WritingMarkup.fileName(title)
-        var path = dir + "/" + base + ".md"
+        var name = base
         var n = 2
-        while fm.fileExists(atPath: path) { path = dir + "/\(base) \(n).md"; n += 1 }
+        while fm.fileExists(atPath: dir + "/" + name) || fm.fileExists(atPath: dir + "/" + name + ".md") { name = "\(base) \(n)"; n += 1 }
+        let path = dir + "/" + name + "/" + name + ".md"
+        do {
+            try fm.createDirectory(atPath: dir + "/" + name + "/Figures", withIntermediateDirectories: true)
+        } catch {
+            tell("Couldn't make the folder \(dir)/\(name)", error.localizedDescription)
+            return nil
+        }
         guard fm.createFile(atPath: path, contents: Data()) else {
             tell("Couldn't make \((path as NSString).lastPathComponent)", "Is the folder \(dir) writable?")
             return nil
@@ -7810,26 +8634,31 @@ final class Writing: ObservableObject {
         guard let t = ask("Rename “\(old)”", info: "Links to it in other notes stay as they are.", value: old, button: "Rename"),
               WritingMarkup.fileName(t) != old else { return }
         if path == current { flush() }
+        let name = WritingMarkup.fileName(t)
         let dir = (path as NSString).deletingLastPathComponent
-        let new = dir + "/" + WritingMarkup.fileName(t) + ".md"
+        // a paper in its own folder: the folder is renamed too
+        let inFolder = Writing.isPaperFolder(path)
+        let newDir = inFolder ? (dir as NSString).deletingLastPathComponent + "/" + name : dir
+        let new = newDir + "/" + name + ".md"
         let fm = FileManager.default
-        do {
-            if new.lowercased() == path.lowercased() {
-                // only the capitals change: go through another name (the disk ignores case)
-                let temp = dir + "/.renaming-\(UUID().uuidString).md"
-                try fm.moveItem(atPath: path, toPath: temp)
-                try fm.moveItem(atPath: temp, toPath: new)
-            } else {
-                guard !fm.fileExists(atPath: new) else {
-                    tell("There's already a note called “\(Writing.title(of: new))”", "Choose another name.")
-                    return
-                }
-                try fm.moveItem(atPath: path, toPath: new)
-            }
-        } catch {
-            tell("Couldn't rename “\(old)”", error.localizedDescription)
+        let taken = inFolder ? newDir : new
+        if taken.lowercased() != (inFolder ? dir : path).lowercased(), fm.fileExists(atPath: taken) {
+            tell("There's already a note called “\(name)”", "Choose another name.")
             return
         }
+        do {
+            try Writing.move(path, to: dir + "/" + name + ".md")
+            if inFolder { try Writing.move(dir, to: newDir) }
+        } catch {
+            tell("Couldn't rename “\(old)”", error.localizedDescription)
+            reload()
+            return
+        }
+        moved(from: path, to: new)
+    }
+
+    /// A note's file moved (renamed, or put in a folder of its own): its place, divider, scroll and the open note follow it.
+    func moved(from path: String, to new: String) {
         if let s = selections.removeValue(forKey: path) { selections[new] = s }
         if let f = splits.removeValue(forKey: path) { setSplit(f, for: new, save: true) }
         if let sc = scrolls.removeValue(forKey: path) { scrolls[new] = sc }
@@ -7846,8 +8675,10 @@ final class Writing: ObservableObject {
 
     func trash(_ path: String) {
         if path == current { flush() }
+        // a paper in its own folder goes with its folder (and its figures)
+        let what = Writing.isPaperFolder(path) ? (path as NSString).deletingLastPathComponent : path
         do {
-            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: what), resultingItemURL: nil)
         } catch {
             tell("Couldn't move “\(Writing.title(of: path))” to the Trash", error.localizedDescription)
             return
@@ -8408,6 +9239,7 @@ struct WritingView: View {
     @AppStorage("showReferences") private var showReferences = true
     @AppStorage("showParkingLot") private var showParkingLot = true
     @AppStorage("showPreview") private var showPreview = false
+    @AppStorage("sideColumn") private var sideColumn = "references"
 
     private var folderShown: String { w.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
 
@@ -8422,8 +9254,8 @@ struct WritingView: View {
         .navigationTitle(w.currentTitle ?? "Writing")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { w.newNote() } label: { Label("New Note", systemImage: "square.and.pencil") }
-                    .help("New note (⌘N)")
+                Button { w.newNote() } label: { Label("New Paper", systemImage: "square.and.pencil") }
+                    .help("New paper, in a folder of its own with a Figures folder (⌘N)")
             }
             ToolbarItem(placement: .primaryAction) {
                 Toggle(isOn: $showParkingLot) { Text("Parking Lot") }
@@ -8432,10 +9264,10 @@ struct WritingView: View {
                     .help("Show or hide the parking lot under the paper: loose notes and ideas, kept in the same file")
             }
             ToolbarItem(placement: .primaryAction) {
-                Toggle(isOn: $showReferences) { Text("References") }
+                Toggle(isOn: $showReferences) { Text(sideColumn == "figures" ? "Figures" : "References") }
                     .toggleStyle(.button)
                     .disabled(w.current == nil)
-                    .help("Show or hide the papers this draft cites")
+                    .help("Show or hide the column of the papers this draft cites and its figures")
             }
             ToolbarItem(placement: .primaryAction) {
                 Toggle(isOn: $showPreview) { Text("Preview") }
@@ -8466,7 +9298,7 @@ struct WritingView: View {
             }
             .overlay {
                 if w.notes.isEmpty {
-                    Text("No notes yet.\nPress ⌘N to start one.")
+                    Text("No papers yet.\nPress ⌘N to start one.")
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
                 } else if w.found?.isEmpty == true {
@@ -8519,7 +9351,7 @@ struct WritingView: View {
             }
             if showReferences {
                 Divider()
-                ReferencesColumn()
+                SideColumn()
             }
             }
         } else {
@@ -8528,7 +9360,7 @@ struct WritingView: View {
                 Text("Pick a note on the left, or start a new one.\nNotes are plain Markdown files in \(folderShown).")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
-                Button("New Note") { w.newNote() }
+                Button("New Paper") { w.newNote() }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -8613,14 +9445,6 @@ struct ReferencesColumn: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("References").font(.headline)
-                Spacer()
-                Text("\(cited.count)").foregroundStyle(.secondary).monospacedDigit()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            Divider()
             if w.references.isEmpty {
                 Text("Papers you cite with @ appear here, most cited first. Papers cited only in the parking lot are listed below them, under To Use.")
                     .font(.callout)
@@ -8641,7 +9465,6 @@ struct ReferencesColumn: View {
                 }
             }
         }
-        .frame(width: 270)
     }
 
     private var cited: [CitedPaper] { w.references.filter { !$0.toUse } }
@@ -8696,7 +9519,9 @@ struct WritingRow: View {
     }
 
     private var sub: String {
-        (note.folder.isEmpty ? "" : note.folder + " · ") + Library.when(note.modified.timeIntervalSince1970)
+        // a paper in its own folder: the folder is the paper, so only what's around it is shown
+        let f = (note.folder as NSString).lastPathComponent == note.title ? (note.folder as NSString).deletingLastPathComponent : note.folder
+        return (f.isEmpty ? "" : f + " · ") + Library.when(note.modified.timeIntervalSince1970)
     }
 }
 
@@ -11375,6 +12200,394 @@ enum PageLabels {
     }
 }
 
+/// 2.26: pages of an ordinary PDF are cited by the numbers printed on them, not by where they fall in the file.
+/// The numbers are read from the text at the top and bottom of each page (`BookPages.folio`); where enough pages in a
+/// row agree (`plan`), every page gets the hidden marker `PageLabels.set` writes, with its printed number. Pages before
+/// printed p. 1 that have no number of their own get an empty marker (cited with no page); unnumbered pages between two
+/// runs that count differently (inserted plates) get "?", so no wrong number is ever cited. Left alone: PDFs that already
+/// have markers (photo books, Set Printed Page Number…, an earlier pass), saved web pages, and PDFs whose own page labels
+/// already agree with their printed numbers (most publishers' books).
+enum PrintedPages {
+    enum Outcome: Equatable {
+        case set(pdfPage: Int, label: String)   // markers written; the first numbered page and its number
+        case same                               // already cited by its printed numbers
+        case unsure                             // no page numbers found, or not enough pages agree
+        case noText                             // a scan without a text layer
+        case skipped                            // web page, already has markers, can't be opened
+        case failed                             // the new copy didn't check out; the file is untouched
+    }
+
+    /// The pass over every PDF has been done on this Mac (set when it finishes).
+    static let doneKey = "printedPagesChecked"
+    /// The file open in the reading window (kept here so background work can avoid it without waiting on the window).
+    private static let lock = NSLock()
+    private static var openPath: String?
+    static func setOpen(_ path: String?) { lock.lock(); openPath = path; lock.unlock() }
+    static func isOpen(_ path: String) -> Bool { lock.lock(); defer { lock.unlock() }; return openPath == path }
+
+    /// The lines of text in the top and bottom 18% of a page, outermost first (at most two of each).
+    static func edgeLines(_ page: PDFPage) -> (top: [String], bottom: [String]) {
+        guard page.rotation % 180 == 0 else { return ([], []) }
+        let box = page.bounds(for: .cropBox)
+        guard box.height > 0 else { return ([], []) }
+        let band = box.height * 0.18
+        func lines(_ r: CGRect) -> [(text: String, y: CGFloat)] {
+            guard let sel = page.selection(for: r) else { return [] }
+            return sel.selectionsByLine().compactMap { l in
+                let t = (l.string ?? "").split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+                return t.isEmpty ? nil : (t, l.bounds(for: page).midY)
+            }
+        }
+        let top = lines(CGRect(x: box.minX, y: box.maxY - band, width: box.width, height: band)).sorted { $0.y > $1.y }
+        let bottom = lines(CGRect(x: box.minX, y: box.minY, width: box.width, height: band)).sorted { $0.y < $1.y }
+        return (top.prefix(2).map(\.text), bottom.prefix(2).map(\.text))
+    }
+
+    struct Run: Equatable {
+        var first: Int, last: Int           // page indexes of its first and last numbered page
+        let offset: Int                     // page index − printed number
+        let firstValue: Int
+        var lastValue: Int
+        var count: Int
+    }
+
+    /// Numbered pages that count on together. A single misread number inside a run is passed over. Only runs of
+    /// `minimum` or more are kept, biggest first, and a run that would number pages backwards against a bigger one
+    /// (a contents page's "Index 248" at the top) is dropped.
+    static func runs(_ found: [(index: Int, value: Int)], minimum: Int) -> [Run] {
+        var out: [Run] = []
+        var cur: Run?
+        for (k, d) in found.enumerated() {
+            let o = d.index - d.value
+            if var c = cur, o == c.offset {
+                c.last = d.index; c.lastValue = d.value; c.count += 1
+                cur = c
+                continue
+            }
+            if let c = cur, k + 1 < found.count, found[k + 1].index - found[k + 1].value == c.offset { continue }
+            if let c = cur { out.append(c) }
+            cur = Run(first: d.index, last: d.index, offset: o, firstValue: d.value, lastValue: d.value, count: 1)
+        }
+        if let c = cur { out.append(c) }
+        var kept: [Run] = []
+        for r in out.filter({ $0.count >= minimum }).sorted(by: { $0.count != $1.count ? $0.count > $1.count : $0.first < $1.first }) {
+            if kept.allSatisfy({ k in (k.last < r.first && k.lastValue < r.firstValue) || (r.last < k.first && r.lastValue < k.firstValue) }) {
+                kept.append(r)
+            }
+        }
+        return kept.sorted { $0.first < $1.first }
+    }
+
+    /// The number to cite for every page, from the number found on each (nil: none), or nil if the numbers found
+    /// don't agree well enough to trust.
+    static func plan(_ found: [String?]) -> [String]? {
+        let count = found.count
+        let minimum = count <= 6 ? 2 : 3
+        let arabic = found.enumerated().compactMap { i, f in f.flatMap(BookPages.arabicValue).map { (index: i, value: $0) } }
+        let roman = found.enumerated().compactMap { i, f in f.flatMap(BookPages.roman).map { (index: i, value: $0) } }
+        let a = runs(arabic, minimum: minimum)
+        guard let start = a.first, a.reduce(0, { $0 + $1.count }) * 2 >= arabic.count else { return nil }
+        let r = runs(roman, minimum: minimum).filter { $0.last < start.first }
+        return (0..<count).map { i -> String in
+            let p = a.last { $0.first <= i }, q = a.first { $0.last >= i }
+            var n: Int?
+            if let p = p, let q = q {
+                if p == q {
+                    n = i - p.offset
+                } else {
+                    let x = i - p.offset, y = i - q.offset
+                    if p.offset == q.offset || (p.lastValue < x && x < q.firstValue) { n = x }
+                    else if p.lastValue < y && y < q.firstValue { n = y }
+                    else { return BookPages.noNumber }
+                }
+            } else if let p = p {
+                n = i - p.offset
+            } else if let q = q, i - q.offset >= 1 {
+                n = i - q.offset
+            }
+            if let n = n { return String(n) }
+            if let rr = r.last(where: { $0.first <= i }) ?? r.first(where: { $0.last >= i }), i - rr.offset >= 1 {
+                return BookPages.romanText(i - rr.offset)
+            }
+            return ""
+        }
+    }
+
+    /// Whether the PDF has page labels of its own (PDFKit reports "1", "2"… for a PDF that has none).
+    static func hasOwnLabels(_ doc: PDFDocument) -> Bool {
+        guard let catalog = doc.documentRef?.catalog else { return false }
+        var d: CGPDFDictionaryRef?
+        return CGPDFDictionaryGetDictionary(catalog, "PageLabels", &d)
+    }
+
+    /// The numbers to put on the PDF's pages, or nil and why not.
+    static func check(_ doc: PDFDocument) -> (labels: [String]?, outcome: Outcome) {
+        guard !doc.isLocked, doc.pageCount > 0, !WebCapture.isCapture(doc) else { return (nil, .skipped) }
+        let pages = (0..<doc.pageCount).compactMap { doc.page(at: $0) }
+        guard pages.count == doc.pageCount else { return (nil, .skipped) }
+        if pages.contains(where: { $0.annotations.contains(where: PageLabels.isMarker) }) { return (nil, .skipped) }
+        let found: [String?] = pages.map { p in
+            autoreleasepool { () -> String? in
+                let e = edgeLines(p)
+                return BookPages.folio(top: e.top, bottom: e.bottom)
+            }
+        }
+        guard let planned = plan(found) else {
+            let text = pages.prefix(3).reduce(0) { $0 + ($1.string?.count ?? 0) }
+            return (nil, text < 50 * min(3, pages.count) ? .noText : .unsure)
+        }
+        let now = pages.enumerated().map { PageLabels.label(of: $1, index: $0) }
+        if hasOwnLabels(doc) {
+            // a publisher's labels that agree with the printed numbers are kept (they also know about blank pages);
+            // labels that just count 1, 2, 3… from the first page, or say something else, are replaced
+            let seen = found.indices.filter { found[$0] != nil }
+            let agree = seen.filter { now[$0] == found[$0] }.count
+            if agree * 2 >= seen.count && now != (1...pages.count).map { String($0) } { return (nil, .same) }
+        }
+        if planned == now { return (nil, .same) }
+        let first = planned.enumerated().first { BookPages.arabicValue($0.element) != nil || BookPages.roman($0.element) != nil }
+        return (planned, .set(pdfPage: (first?.offset ?? 0) + 1, label: first?.element ?? ""))
+    }
+
+    static func apply(_ labels: [String], to doc: PDFDocument) {
+        for (i, l) in labels.enumerated() {
+            if let p = doc.page(at: i) { PageLabels.set(l, on: p, photo: false) }
+        }
+    }
+
+    /// Check one PDF on disk and, if its printed numbers aren't what's cited now, write the markers into it. With
+    /// `backup`, the original is copied there first (keeping its place under the Papers folder). The new copy
+    /// replaces the file only once it has been read back with every page, highlight and note, and the new numbers.
+    /// The file keeps its creation date.
+    static func fix(_ url: URL, backup: URL?) -> Outcome {
+        guard let doc = PDFDocument(url: url) else { return .skipped }
+        let (labels, outcome) = check(doc)
+        guard let labels = labels else { return outcome }
+        apply(labels, to: doc)
+        func marks(_ d: PDFDocument, _ i: Int) -> [String] {
+            d.page(at: i)?.annotations.filter(SavedMarks.ours).map(SavedMarks.mark).sorted() ?? []
+        }
+        let expect = (0..<doc.pageCount).map { marks(doc, $0) }
+        let fm = FileManager.default
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).pdfsearch-saving")
+        guard doc.write(to: tmp), let back = PDFDocument(url: tmp), back.pageCount == labels.count,
+              (0..<back.pageCount).allSatisfy({ marks(back, $0) == expect[$0] }),
+              (0..<back.pageCount).allSatisfy({ i in back.page(at: i).map { PageLabels.label(of: $0, index: i) } == labels[i] })
+        else {
+            try? fm.removeItem(at: tmp)
+            return .failed
+        }
+        let created = (try? fm.attributesOfItem(atPath: url.path))?[.creationDate] as? Date
+        if let b = backup {
+            let rel = Paths.relative(url.path)
+            let dest = b.appendingPathComponent(rel.hasPrefix("/") ? "Elsewhere" + rel : rel)
+            if !fm.fileExists(atPath: dest.path) {
+                do {
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fm.copyItem(at: url, to: dest)
+                } catch {
+                    try? fm.removeItem(at: tmp)
+                    return .failed
+                }
+            }
+        }
+        do { _ = try fm.replaceItemAt(url, withItemAt: tmp) } catch {
+            try? fm.removeItem(at: tmp)
+            return .failed
+        }
+        if let c = created { try? fm.setAttributes([.creationDate: c], ofItemAtPath: url.path) }
+        return outcome
+    }
+
+    /// Where the originals of PDFs changed by the pass are kept: Papers/.page-numbers-backup-<date>.
+    static func backupFolder() -> URL {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return URL(fileURLWithPath: Paths.papers).appendingPathComponent(".page-numbers-backup-" + f.string(from: Date()), isDirectory: true)
+    }
+
+    /// The report the pass leaves in the Papers folder.
+    static var reportPath: String { Paths.papers + "/Page Numbers Report.md" }
+    static func report(set: [(path: String, outcome: Outcome)], noText: [String], failed: [String],
+                       same: Int, unsure: Int, skipped: Int, backup: URL) -> String {
+        let f = DateFormatter()
+        f.dateStyle = .long
+        f.timeStyle = .short
+        func name(_ p: String) -> String { Paths.relative(p) }
+        var out = "# Printed page numbers\n\n"
+        out += "PDF Search \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") checked "
+        out += "\(set.count + noText.count + failed.count + same + unsure + skipped) PDFs on \(f.string(from: Date())). "
+        out += "Highlights, notes and citations in the PDFs below now use the numbers printed on the pages.\n\n"
+        out += "## Set from the printed numbers (\(set.count))\n\n"
+        for s in set.sorted(by: { name($0.path).localizedStandardCompare(name($1.path)) == .orderedAscending }) {
+            if case let .set(pdfPage, label) = s.outcome {
+                out += "- `\(name(s.path))`: PDF page \(pdfPage) is p. \(label)\n"
+            }
+        }
+        if set.isEmpty { out += "None.\n" }
+        out += "\n## No text to read, so not checked (\(noText.count))\n\n"
+        out += "Scans without a text layer. To fix one, open it, go to the page printed 1 (or the first numbered page) and use File ▸ Set Printed Page Number….\n\n"
+        for p in noText.sorted(by: { name($0).localizedStandardCompare(name($1)) == .orderedAscending }) { out += "- `\(name(p))`\n" }
+        if !failed.isEmpty {
+            out += "\n## Couldn't be saved (\(failed.count))\n\nThese are unchanged. Use File ▸ Set Printed Page Number… on them.\n\n"
+            for p in failed.sorted() { out += "- `\(name(p))`\n" }
+        }
+        out += "\n## Left as they were\n\n"
+        out += "- \(same) already cited by their printed numbers (including publishers' page labels that match the pages)\n"
+        out += "- \(unsure) with no page numbers PDF Search could be sure of (many conference papers and web pages have none)\n"
+        out += "- \(skipped) already numbered in PDF Search (book photos, Set Printed Page Number…), saved web pages, or not readable\n"
+        out += "\nThe originals of the changed PDFs are in `\(backup.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))`.\n"
+        return out
+    }
+}
+
+extension BookPages {
+    static func arabicValue(_ s: String) -> Int? { arabic(s) }
+
+    /// 2.26: the number printed on a page of an ordinary PDF, from its top and bottom lines (outermost first): a
+    /// number on its own, or at either end of a running head (as `printedNumber`), then "3 of 26", "Page 3", and a
+    /// top line that begins or ends with a number, like "458 Dylan van der Schyff". Not handwriting. Footnotes at the
+    /// foot of a page ("12 Ibid., 46.") don't count.
+    static func folio(top: [String], bottom: [String]) -> String? {
+        func clean(_ s: String) -> String { s.trimmingCharacters(in: CharacterSet(charactersIn: " .,:;·•-–—|[]()\t")) }
+        func isFolio(_ s: String) -> Bool { (arabic(s).map { $0 < 1500 } ?? false) || roman(s) != nil }
+        func words(_ s: String) -> [String] { s.split(whereSeparator: { $0.isWhitespace }).map(String.init) }
+        for l in top + bottom where isFolio(clean(l)) { return clean(l) }
+        for (group, strict) in [(top, false), (bottom, true)] {
+            for l in group {
+                let parts = words(clean(l))
+                guard parts.count >= 2, parts.count <= 9 else { continue }
+                for (n, rest) in [(parts[parts.count - 1], Array(parts.dropLast())), (parts[0], Array(parts.dropFirst()))] {
+                    if isFolio(n), runningHead(rest, strict: strict) { return n }
+                }
+            }
+        }
+        for l in top + bottom {
+            let w = words(clean(l).lowercased())
+            if w.count >= 3, w[w.count - 2] == "of", arabic(w[w.count - 1]) != nil, arabic(w[w.count - 3]) != nil, isFolio(w[w.count - 3]) {
+                return w[w.count - 3]
+            }
+            if w.count == 2, ["page", "p.", "p", "pg.", "pg"].contains(w[0]), arabic(w[1]) != nil, isFolio(w[1]) { return w[1] }
+        }
+        if let l = top.first {
+            let t = clean(l)
+            let parts = words(t)
+            if parts.count >= 3, parts.count <= 12, !t.hasSuffix(".") {
+                for (n, rest) in [(parts[0], Array(parts.dropFirst())), (parts[parts.count - 1], Array(parts.dropLast()))] {
+                    if let v = arabic(n), v < 1500, rest.joined().filter({ $0.isLetter }).count >= 3,
+                       rest[0].first?.isUppercase == true { return n }
+                }
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Printed page numbers in every PDF (2.26)
+
+extension Library {
+    /// On launch, once per Mac: check every PDF PDF Search knows about (after the index is up to date).
+    func numberPagesOnceAtLaunch() {
+        guard !UserDefaults.standard.bool(forKey: PrintedPages.doneKey), !CommandLine.arguments.contains("--selftest") else { return }
+        writeQ.async { DispatchQueue.main.async { self.numberAllPDFs(asked: false) } }
+    }
+
+    /// File ▸ Use Printed Page Numbers in All PDFs (and the launch pass): every indexed PDF is checked with
+    /// `PrintedPages.fix`; changed ones are backed up first, re-indexed after (so My Notes shows the new numbers),
+    /// and listed in Papers/Page Numbers Report.md. The PDF open in the window is done there instead, so a save from
+    /// the window can't undo it.
+    func numberAllPDFs(asked: Bool) {
+        guard !numberingPages else {
+            if asked { showFlash("Already checking page numbers") }
+            return
+        }
+        numberingPages = true
+        showFlash("Checking the printed page numbers in your PDFs…", seconds: 6)
+        writeQ.async {
+            let paths = Array(self.writer.knownFiles().keys).sorted()
+            DispatchQueue.global(qos: .utility).async {
+                let backup = PrintedPages.backupFolder()
+                let lock = NSLock()
+                var set: [(path: String, outcome: PrintedPages.Outcome)] = []
+                var noText: [String] = [], failed: [String] = []
+                var same = 0, unsure = 0, skipped = 0, done = 0
+                var openOne: String?
+                let ops = OperationQueue()
+                ops.maxConcurrentOperationCount = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2))
+                for p in paths {
+                    ops.addOperation {
+                        var outcome = PrintedPages.Outcome.skipped
+                        var deferred = false
+                        if PrintedPages.isOpen(p) {
+                            deferred = true
+                        } else if FileManager.default.fileExists(atPath: p) {
+                            outcome = autoreleasepool { PrintedPages.fix(URL(fileURLWithPath: p), backup: backup) }
+                        }
+                        lock.lock()
+                        if deferred { openOne = p }
+                        switch outcome {
+                        case .set: set.append((p, outcome))
+                        case .same: same += 1
+                        case .unsure: unsure += 1
+                        case .noText: noText.append(p)
+                        case .failed: failed.append(p)
+                        case .skipped: if !deferred { skipped += 1 }
+                        }
+                        done += 1
+                        let d = done
+                        lock.unlock()
+                        if d % 100 == 0 {
+                            DispatchQueue.main.async { self.showFlash("Checking printed page numbers… \(d) of \(paths.count) PDFs", seconds: 30) }
+                        }
+                    }
+                }
+                ops.waitUntilAllOperationsAreFinished()
+                let text = PrintedPages.report(set: set, noText: noText, failed: failed, same: same, unsure: unsure,
+                                               skipped: skipped, backup: backup)
+                try? text.write(toFile: PrintedPages.reportPath, atomically: true, encoding: .utf8)
+                let changed = set.map { URL(fileURLWithPath: $0.path) }
+                DispatchQueue.main.async {
+                    self.numberingPages = false
+                    UserDefaults.standard.set(true, forKey: PrintedPages.doneKey)
+                    if let o = openOne, let v = Viewer.current, v.path == o { v.numberOpenPDF() }
+                    let n = set.count + (openOne == nil ? 0 : 1)
+                    self.showFlash(n == 0 ? "Page numbers checked: all PDFs already cite their printed numbers"
+                                          : "Printed page numbers set in \(set.count) PDFs. See Papers/Page Numbers Report.md",
+                                   seconds: 12)
+                    self.writeQ.async { self.index(changed) }
+                }
+            }
+        }
+    }
+
+    /// A PDF new to the index (added, downloaded, or in a folder just added) gets its printed numbers before it is
+    /// read. Runs on the index's queue. True if the file was changed.
+    static func numberNewPDF(_ path: String) -> Bool {
+        guard UserDefaults.standard.bool(forKey: PrintedPages.doneKey),          // otherwise the pass will do it
+              !CommandLine.arguments.contains("--selftest") else { return false }
+        if PrintedPages.isOpen(path) {
+            DispatchQueue.main.async { if let v = Viewer.current, v.path == path { v.numberOpenPDF() } }
+            return false
+        }
+        if case .set = PrintedPages.fix(URL(fileURLWithPath: path), backup: nil) { return true }
+        return false
+    }
+}
+
+extension Viewer {
+    /// The open PDF gets its printed numbers in the window (then saved like any other change), so the window's next
+    /// save keeps them. The pages are read from a copy of the file, away from the main thread.
+    func numberOpenPDF() {
+        guard let p = path, let doc = pdfView.document, doc.documentURL?.path == p else { return }
+        let count = doc.pageCount
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let copy = PDFDocument(url: URL(fileURLWithPath: p)), copy.pageCount == count,
+                  let labels = PrintedPages.check(copy).labels else { return }
+            DispatchQueue.main.async { self.applyPrintedPages(labels, path: p) }
+        }
+    }
+}
+
 /// One photographed page, cleaned up and read.
 struct PagePhoto {
     let source: URL
@@ -12605,6 +13818,9 @@ final class DB {
         exec("CREATE TABLE IF NOT EXISTS edits(path TEXT PRIMARY KEY, time REAL)")
         // Recently Added: when each file first arrived. Its own table, because `store` replaces a file's row on every re-read.
         exec("CREATE TABLE IF NOT EXISTS added(path TEXT PRIMARY KEY, time REAL)")
+        // Recently Viewed (2.25): when each paper was last opened for a few seconds, and the page you were on (1-based).
+        // Kept by Clear Index, like `added`.
+        exec("CREATE TABLE IF NOT EXISTS viewed(path TEXT PRIMARY KEY, time REAL, page INTEGER)")
         // Index version 2 adds My Notes: read every PDF once more so its highlights and notes are indexed too.
         var version = 0
         if let st = prepare("PRAGMA user_version"), st.step() { version = st.int(0) }
@@ -12921,6 +14137,29 @@ final class DB {
     /// A save of highlights/notes made in PDF Search.
     func markEdited(_ path: String, at time: Double) {
         run("INSERT OR REPLACE INTO edits(path, time) VALUES (?,?)", [path, time])
+    }
+
+    /// A paper you've had open for a few seconds (2.25). Only the latest 500 are kept.
+    func markViewed(_ path: String, at time: Double, page: Int) {
+        run("INSERT OR REPLACE INTO viewed(path, time, page) VALUES (?,?,?)", [path, time, page])
+        run("DELETE FROM viewed WHERE path NOT IN (SELECT path FROM viewed ORDER BY time DESC LIMIT 500)")
+    }
+
+    /// The page you were on when you left a paper you'd looked at.
+    func viewedPage(_ path: String, page: Int) {
+        run("UPDATE viewed SET page = ? WHERE path = ?", [page, path])
+    }
+
+    /// PDFs you've looked at, newest first, with the page you were on (1-based; 0 if not known).
+    func viewedFiles() -> [(id: Int, path: String, time: Double, page: Int)] {
+        var out: [(id: Int, path: String, time: Double, page: Int)] = []
+        guard let st = prepare("""
+            SELECT files.id, files.path, viewed.time, coalesce(viewed.page, 0) FROM files JOIN viewed ON viewed.path = files.path
+            ORDER BY viewed.time DESC, files.id DESC
+            LIMIT 200
+            """) else { return out }
+        while st.step() { out.append((st.int(0), st.text(1), st.double(2), st.int(3))) }
+        return out
     }
 
     /// PDFs you've changed highlights or notes in, newest first.
