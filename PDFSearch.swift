@@ -21,6 +21,8 @@ struct PDFSearchApp: App {
     @StateObject private var lib = Library.shared
     @AppStorage("writingFont") private var writingFont = "serif"
     @AppStorage("showPreview") private var showPreview = false
+    @AppStorage("showParkingLot") private var showParkingLot = true
+    @AppStorage("readingLot") private var readingLot = false
 
     init() {
         // `PDFSearch --selftest` checks the bibliography code and exits (run by build.sh)
@@ -40,6 +42,11 @@ struct PDFSearchApp: App {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { Writing.shared.newNote() }
                 }
                 .keyboardShortcut("n")
+                // 2.31: a copy of the open paper, figures and all (also: right-click a paper in the list ▸ Duplicate…)
+                Button("Duplicate Paper…") {
+                    if let p = Writing.shared.current { Writing.shared.duplicate(p) } else { NSSound.beep() }
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
                 Divider()
                 Button("Add Paper (PDF)…") { lib.choosePapers() }
                     .keyboardShortcut("o")
@@ -61,32 +68,33 @@ struct PDFSearchApp: App {
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") {
-                    if let v = Viewer.current, !Writing.shared.editorShown { v.undoLast() } else { NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) }
+                    if let v = Viewer.current, !Writing.shared.editorShown, !Writing.typingInReading { v.undoLast() } else { NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) }
                 }
                     .keyboardShortcut("z")
                 Button("Redo") {
-                    if let v = Viewer.current, !Writing.shared.editorShown { v.redoLast() } else { NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) }
+                    if let v = Viewer.current, !Writing.shared.editorShown, !Writing.typingInReading { v.redoLast() } else { NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) }
                 }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .help) {
-                Button("PDF Search README") { lib.readmeRequest += 1 }
+                Button("PDF Search README") { lib.openReadme(writing: lib.page == .writing) }
                     .keyboardShortcut("?", modifiers: .command)
+                Button("How to Write a Paper") { lib.openReadme(writing: true) }
             }
             CommandMenu("Format") {
                 Button("Bold") { Writing.shared.editor?.toggleMarkup("**") }
                     .keyboardShortcut("b")
-                    .disabled(lib.page != .writing)
+                    .disabled(lib.page != .writing && !lib.readingLotShown)
                 Button("Italic") { Writing.shared.editor?.toggleMarkup("*") }
                     .keyboardShortcut("i")
-                    .disabled(lib.page != .writing)
+                    .disabled(lib.page != .writing && !lib.readingLotShown)
                 Divider()
                 Button("Block Quote") { Writing.shared.editor?.toggleQuote() }
                     .keyboardShortcut("'")
-                    .disabled(lib.page != .writing)
+                    .disabled(lib.page != .writing && !lib.readingLotShown)
                 Button("Make Quotation Marks Curly") { Writing.shared.makeQuotesCurly() }
                     .keyboardShortcut("'", modifiers: [.command, .option])
-                    .disabled(lib.page != .writing)
+                    .disabled(lib.page != .writing && !lib.readingLotShown)
                 Divider()
                 Picker("Writing Font", selection: Binding(get: { writingFont }, set: { f in
                     writingFont = f
@@ -104,6 +112,13 @@ struct PDFSearchApp: App {
                     if lib.page != .writing { lib.page = .writing; showPreview = true } else { showPreview.toggle() }
                 }
                     .keyboardShortcut("3")
+                // 2.28: the parking lot, in Writing under the paper, in Reading under the PDF
+                Button((lib.page == .writing ? showParkingLot : readingLot) ? "Hide Parking Lot" : "Show Parking Lot") {
+                    if lib.page == .writing { showParkingLot.toggle() }
+                    else if readingLot { readingLot = false }
+                    else { readingLot = true; lib.focusLotRequest += 1 }
+                }
+                    .keyboardShortcut("4")
                 Divider()
                 Button("Zoom to Fit") { lib.zoomRequest += 1 }
                     .keyboardShortcut("0", modifiers: .command)
@@ -119,7 +134,8 @@ struct PDFSearchApp: App {
             }
             CommandGroup(replacing: .textEditing) {
                 Button("Find…") {
-                    if Writing.shared.editorShown { Writing.shared.showFind() } else { lib.findRequest += 1 }
+                    // 2.34: ⌘F itself is caught before the menus while writing (`Writing.watchFindKey`); this is the menu click
+                    if lib.page == .writing { if !Writing.shared.showFind() { NSSound.beep() } } else { lib.findRequest += 1 }
                 }
                     .keyboardShortcut("f")
                 Button("Search My Notes") { lib.scope = Library.myNotesScope }
@@ -139,6 +155,9 @@ struct PDFSearchApp: App {
                     .keyboardShortcut("c", modifiers: [.command, .shift])
                 Button("Copy LaTeX Citation \\cite{key}") { lib.citeTexRequest += 1 }
                     .keyboardShortcut("c", modifiers: [.command, .shift, .option])
+                Button("Cite This Page in the Parking Lot") { lib.citeThisPage() }
+                    .keyboardShortcut("c", modifiers: [.command, .option])
+                    .disabled(lib.page != .reading)
             }
         }
         Settings {
@@ -350,6 +369,9 @@ struct ContentView: View {
     @State private var showFind = false
     @AppStorage("showMargin") private var showMargin = true
     @AppStorage("marginWidth") private var marginWidth: Double = 290
+    /// 2.28: the parking lot under the PDF (⌘4), and the PDF's share of the height above it
+    @AppStorage("readingLot") private var readingLot = false
+    @AppStorage("readingLotSplit") private var readingLotSplit = 0.68
     @State private var showReadme = false
     /// the paper whose details are being edited (Edit Details…)
     @State private var editing: BibEntry?
@@ -408,10 +430,11 @@ struct ContentView: View {
             AddPaperView(file: req.file, web: req.web).environmentObject(lib)
         }
         .onChange(of: lib.citeTexRequest) { _ in cite(.latex) }
-        .onChange(of: lib.zoomRequest) { _ in viewer.zoomToFit() }
+        // 2.34: in Writing, ⌘0 fits the preview again
+        .onChange(of: lib.zoomRequest) { _ in if lib.page == .writing { PreviewPDFView.zoomToFit() } else { viewer.zoomToFit() } }
         .onChange(of: lib.readmeRequest) { _ in showReadme = true }
         .onChange(of: lib.historyRequest) { req in if let req = req { goInHistory(back: req.back) } }
-        .sheet(isPresented: $showReadme) { ReadmeCard() }
+        .sheet(isPresented: $showReadme) { ReadmeCard(writing: lib.readmeWriting) }
         .sheet(item: $editing) { e in EditDetailsView(entry: e) { editing = nil } }
         .sheet(item: $lib.pageQuestions) { batch in
             PageNumberSheet(batch: batch) { answers in
@@ -653,7 +676,7 @@ struct ContentView: View {
                 Text("\(lib.results.count) matches")
             }
             Spacer()
-            Button("README") { showReadme = true }
+            Button("README") { lib.openReadme(writing: false) }
                 .buttonStyle(.link)
                 .font(.caption)
                 .help("How PDF Search is meant to be used, in one page (also Help ▸ PDF Search README, ⌘?)")
@@ -706,7 +729,19 @@ struct ContentView: View {
 
     var pdfArea: some View {
         HStack(spacing: 0) {
-            pdfPane
+            if readingLot {
+                GeometryReader { g in
+                    let room = max(Double(g.size.height - ReadingLotBar.height), 1)
+                    let top = CGFloat(max(120, min(room - 60, room * readingLotSplit)))
+                    VStack(spacing: 0) {
+                        pdfPane.frame(height: top)
+                        ReadingLotBar(viewer: viewer, split: $readingLotSplit, room: room)
+                        ReadingParkingLot(viewer: viewer)
+                    }
+                }
+            } else {
+                pdfPane
+            }
             if showMargin && viewer.path != nil && entryOnly == nil {
                 ColumnHandle(width: $marginWidth, range: 220...600)
                 MarginColumn(viewer: viewer)
@@ -767,6 +802,9 @@ struct ContentView: View {
                         .menuIndicator(.visible)
                         .disabled(viewer.path == nil && entryOnly == nil)
                         .help("Copy this paper's citation, then paste it into your writing")
+                    Toggle(isOn: $readingLot) { Text("Parking Lot") }
+                        .toggleStyle(.button)
+                        .help("Show or hide, under the PDF, the parking lot of the paper you're writing: notes for it while you read (⌘4)")
                     Toggle(isOn: $showMargin) { Text("Notes") }
                         .toggleStyle(.button)
                         .help("Show or hide the notes column (your highlights and notes)")
@@ -955,10 +993,16 @@ struct HitRow: View {
     }
 }
 
-/// README: how the app is meant to be used, in plain English, on one page (Help ▸ PDF Search README, ⌘?,
-/// or the README link under the results).
+/// README: how the app is meant to be used (Help ▸ PDF Search README, ⌘?, the README link under the results, and
+/// How to Write in the Writing toolbar). Two tabs: Reading, and Writing, which is a whole example paper with
+/// what each part becomes, the figure settings with sketches of where they put a figure, and a button that opens
+/// the example as a real paper.
 struct ReadmeCard: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var tab: String
+
+    init(writing: Bool = false) { _tab = State(initialValue: writing ? "writing" : "reading") }
+
     private let steps: [(String, String)] = [
         ("Add a paper",
          "Drag a PDF onto the window. Check the citation details on the card, then click Add to Library. The PDF is filed in your Papers folder."),
@@ -968,43 +1012,368 @@ struct ReadmeCard: View {
          "Put photos of book pages in the Book Photos folder (File ▸ Open Book Photos Folder), and PDF Search takes them by itself. They become a searchable PDF of the book, in page order. Add one book at a time, or start each book’s photos with its copyright page. A new book always needs its copyright page."),
         ("Find",
          "Type words: a PDF must contain them all, anywhere in it (capitals don’t matter). Put \"quotes\" around an exact phrase. Use “Search in” to narrow it: a folder, My Notes (only what you’ve written), Recently Viewed (papers you’ve read, ⇧⌘R), Recently Edited (papers you’ve worked on), or the papers your draft cites."),
-        ("Your references",
-         "In Writing, the References column lists every paper your draft cites with [@key], most cited first; click one to open it. Search in ▸ Cited in your draft searches just those papers (⇧⌘B). Papers cited only in the draft’s parking lot are listed under To Use."),
         ("Read",
          "Click a result. Your search words are marked in orange; ⌘G jumps to the next one. ⌘[ goes back to the paper you were reading before, at the page you were on, and ⌘] forward again, as in a web browser."),
         ("Highlight",
          "Select a passage and press H, then type your thought in the box on the right. Tick Essential for the few passages that matter most. Add #tags (e.g. #improvisation) to group ideas across papers; click a tag to see them all."),
         ("Your notes stay with the PDF",
          "Highlights and notes are saved inside the PDF itself, so they go wherever the PDF goes."),
-        ("Write",
-         "Click Writing at the top of the window (⌘2) for your notes and drafts: plain Markdown files in your Writing folder. Each draft has the paper on top and a parking lot for loose notes and ideas below it, each with its own word count; drag the bar between them to resize. Type @ and a few letters to cite a paper as [@key]; the Insert button on a highlight puts the quote and its citation where you last wrote, in the paper or the parking lot. Format ▸ Block Quote (⌘') sets a passage off as a quotation; lists and quotes carry on when you press Return; quotation marks turn curly as you type. Format ▸ Writing Font chooses the typeface."),
+        ("Jot notes for your paper",
+         "Press ⌘4, or click Parking Lot in the toolbar: the parking lot of the paper you have open in Writing opens under the PDF, with your highlights still beside it. It’s the same text as under the paper in Writing. Drag the bar between them to give the PDF more or less room. Type a thought, then press ⌥⌘C (Cite This Page): it adds [@key, p. 66] for the page you’re reading, so the note keeps its source. ⌘4 again hides it."),
         ("Cite",
-         "Copy Citation gives you [@key] for Pandoc and your writing, or \\cite{key} for LaTeX and Overleaf."),
+         "Copy Citation gives you [@key] for your writing, or \\cite{key} for LaTeX and Overleaf. The Insert button on a highlight puts the quote and its citation into your paper where you last wrote, or into the parking lot while it’s showing beside the PDF."),
     ]
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("How PDF Search works").font(.title2.weight(.semibold))
-            VStack(alignment: .leading, spacing: 11) {
-                ForEach(steps.indices, id: \.self) { i in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("\(i + 1)").font(.callout.monospacedDigit().weight(.semibold)).foregroundStyle(.secondary)
-                            .frame(width: 14, alignment: .trailing)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(steps[i].0).font(.headline)
-                            Text(steps[i].1).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("How PDF Search works").font(.title2.weight(.semibold))
+                Spacer()
+                Picker("", selection: $tab) {
+                    Text("Reading").tag("reading")
+                    Text("Writing").tag("writing")
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 200)
             }
+            ScrollView {
+                Group {
+                    if tab == "writing" { writing } else { reading }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 10)
+            }
+            .frame(height: 620)
             HStack {
                 Text("The full manual is “PDF Search Manual.md” in the Obsidian Vault folder on your Research drive.").font(.caption).foregroundStyle(.tertiary)
                 Spacer()
+                if tab == "writing" {
+                    Button("Open This Example as a Paper") {
+                        dismiss()
+                        Writing.shared.openExample()
+                    }
+                    .help("Makes “Example Paper” in your Writing folder (if it isn’t there yet), with its two figures, and opens it beside its Preview")
+                }
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-            .padding(.top, 4)
         }
         .padding(22)
-        .frame(width: 520)
+        .frame(width: 820)
+    }
+
+    // MARK: Reading
+
+    private var reading: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            ForEach(steps.indices, id: \.self) { i in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text("\(i + 1)").font(.callout.monospacedDigit().weight(.semibold)).foregroundStyle(.secondary)
+                        .frame(width: 18, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(steps[i].0).font(.headline)
+                        Text(steps[i].1).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            Text("Writing has its own tab: an example paper, citations and figures.").foregroundStyle(.secondary).padding(.top, 6)
+        }
+    }
+
+    // MARK: Writing
+
+    private var writing: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Writing a paper").font(.headline)
+                Text(verbatim: "Click Writing at the top of the window (⌘2). A paper is one plain-text file, in a folder of its own in your Writing folder, with a Figures folder beside it (File ▸ New Paper, ⌘N). Preview (⌘3) typesets it in the conference template as you write. Here is a whole short paper, exactly as you’d type it; on the right, what each part becomes.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            example
+            figures
+            more
+        }
+    }
+
+    /// The example paper, a part at a time, with what each becomes.
+    private var example: some View {
+        Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 0) {
+            GridRow {
+                Text("You type").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text("You get").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            .padding(.bottom, 6)
+            ForEach(WritingGuide.parts.indices, id: \.self) { i in
+                GridRow {
+                    Text(WritingGuide.parts[i].source)
+                        .font(.system(size: 12, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 430, alignment: .leading)
+                        .padding(.vertical, 7)
+                        .padding(.horizontal, 10)
+                        .background(Color.secondary.opacity(i % 2 == 0 ? 0.10 : 0.06))
+                    Text(WritingGuide.parts[i].becomes)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 7)
+                }
+            }
+        }
+    }
+
+    /// The figure settings: a sketch of the page for each, then the table.
+    private var figures: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Figures: how wide, and where").font(.headline)
+            Text(verbatim: "Drag a picture into your paper where you want it: from the Finder, a web page or a screenshot. It’s copied into the paper’s Figures folder, and goes in as ![Caption](Figures/name.png) on a line of its own, after the paragraph you dropped it on, with “Caption” selected: type the caption. (Pictures dropped on the Figures column instead, the References | Figures switch at the top of the right-hand column, wait there until you double-click or drag one into the paper.) To make a figure wider or move it, right-click it (in the paper or in the Figures column), or type settings in braces right after it. Where each one puts the figure (blue):")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(WritingGuide.sketches.indices, id: \.self) { i in
+                    let s = WritingGuide.sketches[i]
+                    VStack(spacing: 5) {
+                        PageSketch(wide: s.wide, place: s.place)
+                        Text(s.code).font(.system(size: 11, design: .monospaced))
+                        Text(s.words).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(width: 96)
+                }
+            }
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 5) {
+                ForEach(WritingGuide.settings.indices, id: \.self) { i in
+                    GridRow {
+                        Text(WritingGuide.settings[i].0).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                        Text(WritingGuide.settings[i].1).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+            Text(verbatim: "Put several in one pair of braces: {.wide .bottom width=80%}. A figure across both columns comes on the next page at the earliest (that’s LaTeX’s rule, so {.wide .top} can’t reach page 1: use {.banner} for that), and LaTeX moves any figure on to the next page if it doesn’t fit where you asked. In the paper, each picture sits on a grey band with “Fig. 1”, “Fig. 2” … in the margin. Its file name turns orange if the picture isn’t in Figures, and a setting PDF Search doesn’t know turns orange too.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var more: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Also").font(.headline)
+            ForEach(WritingGuide.tips.indices, id: \.self) { i in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("•").foregroundStyle(.secondary)
+                    (Text(WritingGuide.tips[i].0).fontWeight(.semibold) + Text(" " + WritingGuide.tips[i].1).foregroundColor(.secondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
+
+/// A little page in two columns, with a figure (blue) where a setting puts it: for the Writing README.
+struct PageSketch: View {
+    let wide: Bool
+    let place: PaperTeX.Layout.Place
+
+    var body: some View {
+        Canvas { ctx, size in
+            let page = CGRect(origin: .zero, size: size).insetBy(dx: 0.5, dy: 0.5)
+            ctx.fill(Path(roundedRect: page, cornerRadius: 3), with: .color(Color(nsColor: .textBackgroundColor)))
+            ctx.stroke(Path(roundedRect: page, cornerRadius: 3), with: .color(Color.secondary.opacity(0.6)))
+            let m: CGFloat = 7, gap: CGFloat = 5
+            let colW = (size.width - 2 * m - gap) / 2
+            let figH = size.height * 0.27
+            let full = size.width - 2 * m
+            let fig: CGRect
+            switch (wide, place) {
+            case (_, .banner): fig = CGRect(x: m, y: m + 8, width: full, height: figH * 0.8)
+            case (_, .page): fig = CGRect(x: m, y: m, width: full, height: size.height - 2 * m)
+            case (true, .bottom): fig = CGRect(x: m, y: size.height - m - figH, width: full, height: figH)
+            case (true, _): fig = CGRect(x: m, y: m, width: full, height: figH)
+            case (false, .bottom): fig = CGRect(x: m, y: size.height - m - figH, width: colW, height: figH)
+            case (false, .here): fig = CGRect(x: m, y: size.height * 0.40, width: colW, height: figH * 0.85)
+            default: fig = CGRect(x: m, y: m, width: colW, height: figH)
+            }
+            // a banner sits under the title (the short line at the top)
+            let titleBand = place == .banner ? CGRect(x: m, y: m, width: full, height: 7) : .null
+            if place == .banner {
+                ctx.fill(Path(CGRect(x: size.width * 0.25, y: m + 2, width: size.width * 0.5, height: 2.4)), with: .color(Color.secondary.opacity(0.8)))
+            }
+            for col in 0..<2 {
+                let x = m + CGFloat(col) * (colW + gap)
+                var y = m + 1
+                while y < size.height - m {
+                    let line = CGRect(x: x, y: y, width: colW, height: 1.6)
+                    if !fig.insetBy(dx: 0, dy: -2.5).intersects(line) && !titleBand.intersects(line) {
+                        ctx.fill(Path(line), with: .color(Color.secondary.opacity(0.45)))
+                    }
+                    y += 4.2
+                }
+            }
+            ctx.fill(Path(roundedRect: fig, cornerRadius: 2), with: .color(Color.accentColor.opacity(0.45)))
+        }
+        .frame(width: 70, height: 92)
+    }
+}
+
+/// The example paper in the Writing README, the figure settings, and the example's pictures.
+enum WritingGuide {
+    struct Part { let source: String; let becomes: String }
+
+    static let parts: [Part] = [
+        Part(source: "# Clicks from a Shift Register",
+             becomes: "The title. The first heading is always the title."),
+        Part(source: "# Abstract\nWe present a small library of drum circuits built from CMOS logic chips.",
+             becomes: "The abstract: a heading called Abstract, and the paragraph under it."),
+        Part(source: "# Keywords\nCMOS, rhythm, youth programs",
+             becomes: "The keywords, separated by commas."),
+        Part(source: "# Introduction",
+             becomes: "Any other heading starts a section: “1 Introduction”."),
+        Part(source: "Circuit bending began as a folk practice [@ghazala2004folk]. @collins2009handmade turned it into a course.",
+             becomes: "Each line is a paragraph. [@key] cites in brackets: “… a folk practice [3].” @key names the author in your sentence: “Collins [2] turned it …”. Type @ and a few letters to pick a paper from your library; the references are listed at the end, numbered A–Z by author."),
+        Part(source: "A shift register can be heard as a rhythm [@blasser2015stores, p. 66].",
+             becomes: "With a page: “[1, p. 66]”. Several papers at once: [@a; @b]."),
+        Part(source: "## The circuit",
+             becomes: "## makes a subsection (“1.1 The circuit”); ### one level further down."),
+        Part(source: "The clock is set by *one* resistor, **not** two.^[Footnotes go in here.]",
+             becomes: "Italic, bold (⌘I, ⌘B), and a footnote: ^[ … ] becomes a footnote at the bottom of the page."),
+        Part(source: "> A long quotation sits on its own line as a block quote.",
+             becomes: "A block quote (⌘'), set in from both sides."),
+        Part(source: "- one oscillator\n- one shift register",
+             becomes: "A bulleted list. Numbered: 1. 2. 3."),
+        Part(source: "![The drum circuit on a breadboard.](Figures/breadboard.png)",
+             becomes: "A figure: “Figure 1: The drum circuit on a breadboard.” You don’t type this line: drag the picture into the paper and it’s written for you; you type the caption, in [ ]. The picture is breadboard.png in this paper’s Figures folder. With nothing after it, it’s one column wide, and LaTeX puts it where there’s room."),
+        Part(source: "![The whole schematic, clock to output.](Figures/schematic.png){.wide .top}",
+             becomes: "Figure 2, with settings in braces: across both columns, at the top of a page (here, page 2: a two-column figure never comes before the next page; for a picture across the top of page 1, under the title, use {.banner}). Right-click a figure to choose these instead of typing them (see below)."),
+        Part(source: "# Acknowledgments\nThanks to the students and the library.",
+             becomes: "Goes where the template puts acknowledgments."),
+        Part(source: "<!-- check the parts list -->",
+             becomes: "A note to yourself: left out of the paper."),
+    ]
+
+    /// The sketches: what to type, and where it puts the figure.
+    static let sketches: [(code: String, words: String, wide: Bool, place: PaperTeX.Layout.Place)] = [
+        ("{.banner}", "page 1, across the top, under the title", true, .banner),
+        ("(nothing)", "one column, where LaTeX finds room", false, .auto),
+        ("{.bottom}", "one column, bottom of a page", false, .bottom),
+        ("{.here}", "one column, right where it is in the text", false, .here),
+        ("{.wide}", "both columns, top of a page", true, .top),
+        ("{.wide .bottom}", "both columns, bottom of a page", true, .bottom),
+        ("{.page}", "a page of its own", false, .page),
+    ]
+
+    static let settings: [(String, String)] = [
+        ("{.banner}", "a banner across the top of page 1, under the title (the template’s “teaser figure”); numbered Figure 1"),
+        ("{.wide}", "across both columns (without it: one column)"),
+        ("{.top}   {.bottom}", "at the top, or the bottom, of a page"),
+        ("{.here}", "right here in the text (one-column figures only; a wide one goes to the top)"),
+        ("{.page}", "on a page of its own"),
+        ("{.previous}   {.next}", "a page earlier, or later, than LaTeX would put it; the picture's line stays where it is in your text"),
+        ("{page=4}   {page=4 .bottom .right}", "pinned: on page 4 whatever else moves, at the top (or .bottom); .right for the right-hand column"),
+        ("{width=70%}", "70% of the column, or of the page with .wide or .banner"),
+        ("{.wide .bottom width=80%}", "several at once"),
+    ]
+
+    static let tips: [(String, String)] = [
+        ("Parking lot.", "Below the bar under the paper is your parking lot: loose notes and ideas, in the same file, never in the paper. ⌘4 shows or hides it. While reading, ⌘4 shows it under the PDF, and ⌥⌘C (Cite This Page) adds [@key, p. 66] for the page you’re on."),
+        ("Figure numbers.", "To mention a figure, type @fig: and choose it from the list: @fig:course-datasheet prints as “Figure 6” and stays right when figures are added or moved. Its number shows in grey beside it; ⌘-click goes to the figure. [@fig:a; @fig:b] prints “Figures 5 and 6”."),
+        ("Keep a long version.", "Before cutting, right-click the paper in the list ▸ Duplicate… (or File ▸ Duplicate Paper…, ⇧⌘S). The copy, figures and all, is a new paper with the name you give it. Keep cutting in the original."),
+        ("References column.", "Lists every paper the draft cites, most cited first; click one to open it. Search in ▸ Cited in your draft (⇧⌘B) searches just those."),
+        ("Quotes from your reading.", "The Insert button on a highlight puts the quote and its citation where you last wrote."),
+        ("Templates.", "Preview uses the template in Writing ▸ Templates (NIME is there). Drop another conference’s template folder or .zip in it to use that one."),
+        ("Curly quotes.", "Quotation marks turn curly as you type; Format ▸ Writing Font chooses the typeface."),
+    ]
+
+    /// The example as a file: the parts above, then the parking lot.
+    static var text: String {
+        parts.map { $0.source }.joined(separator: "\n\n") + "\n\n" + WritingMarkup.parkingMarker + "\n\nLoose ideas go down here, under the bar. They're never part of the paper.\n"
+    }
+
+    /// The example's two pictures: a breadboard (one column) and a wide block diagram.
+    static func drawFigures(into dir: String) {
+        func save(_ w: Int, _ h: Int, _ name: String, _ draw: (CGContext, CGFloat, CGFloat) -> Void) {
+            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4,
+                                             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                  let g = NSGraphicsContext(bitmapImageRep: rep) else { return }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = g
+            let c = g.cgContext
+            c.setFillColor(NSColor.white.cgColor)
+            c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            draw(c, CGFloat(w), CGFloat(h))
+            NSGraphicsContext.restoreGraphicsState()
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: dir + "/" + name))
+            }
+        }
+        save(900, 600, "breadboard.png") { c, w, h in
+            c.setFillColor(NSColor(white: 0.92, alpha: 1).cgColor)
+            c.fill(CGRect(x: 40, y: 40, width: w - 80, height: h - 80))
+            c.setFillColor(NSColor(white: 0.6, alpha: 1).cgColor)
+            var y: CGFloat = 70
+            while y < h - 60 {
+                var x: CGFloat = 70
+                while x < w - 60 { c.fillEllipse(in: CGRect(x: x, y: y, width: 9, height: 9)); x += 26 }
+                y += 26
+            }
+            c.setFillColor(NSColor(white: 0.15, alpha: 1).cgColor)
+            c.fill(CGRect(x: 190, y: 255, width: 210, height: 90))
+            c.fill(CGRect(x: 500, y: 255, width: 250, height: 90))
+            c.setLineWidth(7)
+            c.setLineCap(.round)
+            c.setStrokeColor(NSColor.systemRed.cgColor)
+            c.move(to: CGPoint(x: 300, y: 345)); c.addLine(to: CGPoint(x: 610, y: 480)); c.strokePath()
+            c.setStrokeColor(NSColor.systemBlue.cgColor)
+            c.move(to: CGPoint(x: 240, y: 255)); c.addLine(to: CGPoint(x: 560, y: 125)); c.strokePath()
+            c.setStrokeColor(NSColor.systemGreen.cgColor)
+            c.move(to: CGPoint(x: 400, y: 300)); c.addLine(to: CGPoint(x: 500, y: 300)); c.strokePath()
+        }
+        save(1800, 480, "schematic.png") { c, w, h in
+            let names = ["Clock", "Shift register", "Mixer", "Output"]
+            let bw: CGFloat = 300, bh: CGFloat = 150
+            let step = (w - 160 - bw) / CGFloat(names.count - 1)
+            c.setLineWidth(5)
+            c.setStrokeColor(NSColor.black.cgColor)
+            let font: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 44), .foregroundColor: NSColor.black]
+            for (i, n) in names.enumerated() {
+                let r = CGRect(x: 80 + CGFloat(i) * step, y: (h - bh) / 2, width: bw, height: bh)
+                c.stroke(r)
+                if i > 0 {
+                    c.move(to: CGPoint(x: r.minX - step + bw, y: h / 2)); c.addLine(to: CGPoint(x: r.minX, y: h / 2)); c.strokePath()
+                }
+                let s = n as NSString
+                let size = s.size(withAttributes: font)
+                s.draw(at: CGPoint(x: r.midX - size.width / 2, y: r.midY - size.height / 2), withAttributes: font)
+            }
+        }
+    }
+}
+
+extension Writing {
+    /// Help ▸ Writing ▸ Open This Example as a Paper: "Example Paper" in the Writing folder (made the first time,
+    /// with its two figures), opened with its Preview and Figures column showing.
+    func openExample() {
+        let dir = folder + "/Example Paper"
+        let path = dir + "/Example Paper.md"
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: path) {
+            do {
+                try fm.createDirectory(atPath: dir + "/Figures", withIntermediateDirectories: true)
+                try WritingGuide.text.write(toFile: path, atomically: true, encoding: .utf8)
+            } catch {
+                NSSound.beep()
+                status = "Couldn't make the example paper: \(error.localizedDescription)"
+                return
+            }
+            WritingGuide.drawFigures(into: dir + "/Figures")
+        }
+        Library.shared.page = .writing
+        UserDefaults.standard.set(true, forKey: "showPreview")
+        UserDefaults.standard.set(true, forKey: "showReferences")
+        UserDefaults.standard.set("figures", forKey: "sideColumn")
+        query = ""
+        reload()
+        open(path)
     }
 }
 
@@ -2607,7 +2976,16 @@ final class Viewer: ObservableObject {
         v.displaysPageBreaks = true
         return v
     }()
-    @Published private(set) var path: String? { didSet { PrintedPages.setOpen(path) } }
+    @Published private(set) var path: String? {
+        didSet {
+            PrintedPages.setOpen(path)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let l = self.currentPageLabel ?? ""
+                if l != self.pageLabel { self.pageLabel = l }
+            }
+        }
+    }
     @Published private(set) var title = "PDF Search"
     @Published private(set) var matchCount = 0
     @Published private(set) var matchIndex = 0
@@ -2647,6 +3025,13 @@ final class Viewer: ObservableObject {
     @Published private(set) var summary = ""
     /// bumped each time a document finishes loading (resets the summary box)
     @Published private(set) var docGen = 0
+    /// 2.28: the printed number of the page on screen ("" for a saved web page), for Cite This Page
+    @Published private(set) var pageLabel = ""
+    /// the same, worked out now; nil when no PDF is showing
+    var currentPageLabel: String? {
+        guard path != nil, let doc = pdfView.document, let page = pdfView.currentPage else { return nil }
+        return PageLabels.label(of: page, index: doc.index(for: page))
+    }
 
     // 2.25: papers you've looked at (Search in ▸ Recently Viewed) and Back / Forward between them
     /// a paper counts as looked at once it has been on screen this long, so arrowing down the results doesn't
@@ -2683,6 +3068,13 @@ final class Viewer: ObservableObject {
             self?.flushSave()
             _ = self?.leave(wait: true)      // the page you were on, for Recently Viewed next time
         })
+        for name in [Notification.Name.PDFViewPageChanged, .PDFViewDocumentChanged] {
+            observers.append(nc.addObserver(forName: name, object: pdfView, queue: .main) { [weak self] _ in
+                guard let self = self else { return }
+                let l = self.currentPageLabel ?? ""
+                if l != self.pageLabel { self.pageLabel = l }
+            })
+        }
         pdfView.onHighlightAndNote = { [weak self] _, level in self?.highlightAndComment(level) }
         pdfView.onScanSelection = { [weak self] has in
             guard let self = self, has != self.hasSelection else { return }
@@ -3574,6 +3966,36 @@ final class Library: ObservableObject {
     @Published var zoomRequest = 0
     /// bumped by Help ▸ PDF Search README
     @Published var readmeRequest = 0
+    /// which tab the README opens on
+    var readmeWriting = false
+    /// 2.28: the parking lot is showing under the PDF in Reading (Format and Insert go to it)
+    @Published var readingLotShown = false
+    /// bumped to put the cursor in Reading's parking lot (View ▸ Show Parking Lot, Cite This Page)
+    @Published var focusLotRequest = 0
+
+    /// Cite This Page (⌥⌘C): [@key, p. 66] for the paper and printed page on screen, put in the parking lot
+    /// of the paper open in Writing at its cursor; shows the parking lot under the PDF if it isn't showing.
+    func citeThisPage() {
+        guard let v = Viewer.current, let path = v.path, let label = v.currentPageLabel else {
+            showFlash("Open a PDF to cite its page")
+            return
+        }
+        var e = bib.entry(forPath: path)
+        if let x = e, !x.inLibrary { e = ensureInLibrary(x)?.entry ?? x }
+        guard let entry = e else {
+            showFlash("This PDF has no citation details yet: Edit Details… first")
+            return
+        }
+        let cite = WritingMarkup.pageCitation(key: entry.key, label: label)
+        UserDefaults.standard.set(true, forKey: "readingLot")
+        guard let title = DraftTarget.shared.title, Writing.shared.insert(cite, into: .lot) != nil else {
+            showFlash("Open a paper in Writing first (⌘2): its parking lot is where page citations go")
+            return
+        }
+        focusLotRequest += 1
+        showFlash("Added \(cite) to the parking lot of “\(title)”")
+    }
+    func openReadme(writing: Bool) { readmeWriting = writing; readmeRequest += 1 }
     /// View ▸ Back / Forward (2.25): the window goes there (`ContentView.goInHistory`)
     @Published private(set) var historyRequest: HistoryRequest?
     /// whether Back / Forward have somewhere to go (set by `Viewer`)
@@ -5676,6 +6098,111 @@ enum SelfTest {
             print("SELFTEST preview tex: \(parts.title) | \(parts.abstract) | \(parts.keywords) | \(parts.cites) | \(parts.body.replacingOccurrences(of: "\n", with: " / ")) (expect A Title \\& More | Short \\emph{abstract}. | glitch, CMOS | true | \\section{Introduction} / First 50\\% \\citep[p.~97]{smith2020a}. /  / \\begin{itemize} / \\item{} one / \\end{itemize} / \\subsection{Detail} / Text \\citet{lee2021c}.)")
             let pre = PaperTeX.preamble("%\\documentclass[sigconf,anonymous,review]{nimeart}\n\\documentclass[sigconf]{nimeart}\n\\begin{document}\n\\bibliographystyle{ACM-Reference-Format}")
             print("SELFTEST preview template: \(pre.preamble.split(separator: "\n").last ?? "") \(pre.bibStyle) (expect \\documentclass[sigconf,anonymous]{nimeart} ACM-Reference-Format)")
+            // a picture's settings: {.wide .bottom width=70%}, read, written back, and as LaTeX
+            let lay = PaperTeX.pictures(in: "![C](Figures/a.png){.wide .bottom width=70% oops}")[0]
+            let rel = PaperTeX.relayout(lay) { $0.wide = false; $0.place = .here }
+            let cleared = PaperTeX.relayout(lay) { $0 = PaperTeX.Layout() }
+            let layTex = PaperTeX.document(paper: "# T\n\n![Wide](Figures/a.png){.wide .bottom}\n![Here](Figures/b.png){.here width=50%}\n", template: "\\documentclass{article}\n\\begin{document}\n")
+            print("SELFTEST figure layout: \(lay.layout.wide) \(lay.layout.place.rawValue) \(lay.layout.width ?? 0) \(lay.layout.unknown) \(lay.layout.placement) | \(rel.with) | \(cleared.with.isEmpty) \(cleared.range.length) | \(layTex.contains("\\begin{figure*}[!b]")) \(layTex.contains("\\usepackage{stfloats}")) \(layTex.contains("\\begin{figure}[H]")) \(layTex.contains("width=0.50\\columnwidth")) (expect true bottom 70 [\"oops\"] !b | {.here width=70% oops} | true 30 | true true true true)")
+            // {.banner}: the template's teaser figure, before \maketitle; numbered first
+            let ban = PaperTeX.pictures(in: "![B](Figures/a.png){.banner width=80%}")[0]
+            let banTex = PaperTeX.document(paper: "# T\n\n# Intro\nText.\n![One](Figures/b.png)\n![Top](Figures/a.png){.banner}\n", template: "\\documentclass{article}\n\\begin{document}\n")
+            let banAt = banTex.range(of: "\\begin{teaserfigure}\n\\centering"), titleAt = banTex.range(of: "\\maketitle")
+            let banOne = PaperTeX.relayout(ban, FigureMenu.oneColumn).with
+            let banNums = FigureShelf.numbers(in: "![x](Figures/b.png)\n![y](Figures/a.png){.banner}").sorted { $0.value < $1.value }.map { "\($0.key) \($0.value)" }
+            print("SELFTEST banner: \(ban.layout.place.rawValue) \(ban.layout.wide) \(ban.layout.settings) \(PaperTeX.pictures(in: "![x](a.png){.teaser}")[0].layout.place.rawValue) \(banOne) | \(banAt != nil && titleAt != nil && banAt!.lowerBound < titleAt!.lowerBound) \(banTex.contains("\\@ifundefined{teaserfigure}")) \(banTex.components(separatedBy: "\\begin{figure}[tbp]").count - 1) | \(banNums) (expect banner true {.banner width=80%} banner {width=80%} | true true 1 | [\"a.png 1\", \"b.png 2\"])")
+            // 2.28: Cite This Page, and what it looks like once it's in the parking lot
+            let pc = WritingMarkup.pageCitation(key: "blasser2015stores", label: "66")
+            let pcLinks = WritingMarkup.markup("A thought " + pc).links.map { l -> String in if case .paper(let k, let pg) = l.target { return k + " " + pg }; return "" }
+            print("SELFTEST cite this page: \(pc) \(WritingMarkup.pageCitation(key: "w", label: "")) \(WritingMarkup.pageCitation(key: "p", label: "?")) \(pcLinks) (expect [@blasser2015stores, p. 66] [@w] [@p] [\"blasser2015stores 66\"])")
+            // the README's example paper, as Open This Example as a Paper writes it
+            let guide = PaperTeX.parts(WritingMarkup.split(WritingGuide.text).paper)
+            let guideTex = PaperTeX.document(paper: WritingMarkup.split(WritingGuide.text).paper, template: "\\documentclass{article}\n\\begin{document}\n")
+            print("SELFTEST writing guide: \(guide.title) | \(guide.keywords) | \(guide.figures) \(guideTex.contains("\\begin{figure*}[!t]")) \(guide.body.contains("\\footnote{")) \(guide.body.contains("check the parts")) (expect Clicks from a Shift Register | CMOS, rhythm, youth programs | 2 true true false)")
+            // 2.29: pictures dropped into the paper: copied into Figures under a clean name (a number if taken);
+            // one already in Figures isn't copied again; then placed as figure lines
+            do {
+                let fm = FileManager.default
+                let d = NSTemporaryDirectory() + "pdfsearch-drop-selftest-" + UUID().uuidString
+                try? fm.createDirectory(atPath: d + "/Figures", withIntermediateDirectories: true)
+                try? Data([137, 80, 78, 71]).write(to: URL(fileURLWithPath: d + "/My Picture!.png"))
+                try? Data([137, 80, 78, 71]).write(to: URL(fileURLWithPath: d + "/Figures/old.jpg"))
+                let src = URL(fileURLWithPath: d + "/My Picture!.png")
+                let first = FigureShelf.shared.add([src], into: d + "/Figures")
+                let again = FigureShelf.shared.add([src, URL(fileURLWithPath: d + "/Figures/old.jpg")], into: d + "/Figures")
+                let lines = (first + again).map(Writing.figureMarkdown).joined(separator: " ")
+                print("SELFTEST figure drop: \(first) \(again) \(lines) (expect [\"My-Picture-.png\"] [\"My-Picture--2.png\", \"old.jpg\"] ![Caption](Figures/My-Picture-.png) ![Caption](Figures/My-Picture--2.png) ![Caption](Figures/old.jpg))")
+                try? fm.removeItem(atPath: d)
+            }
+            // 2.32: figure references: names from labels or file names (a name used twice gets -2), numbered banners first;
+            // @fig: and [@fig:a; @fig:b] in the text as \ref, \label after each caption; @fig: isn't a citation
+            do {
+                let refPaper = "# T\n\n![Banner.](Figures/top.jpg){.banner}\n\nSee @fig:chips and [@fig:top; @fig:mine], not @fig:nope.\n\n![Chips.](Figures/Chips.png)\n\n![Mine.](<Figures/My Pic!.png>){#fig:mine .wide}\n\n![Again.](Figures/chips.jpg)\n\n<!-- ![Gone.](Figures/gone.png) -->\n"
+                let list = PaperTeX.figureList(refPaper).map { "\($0.name) \($0.number)" }
+                let rp = PaperTeX.parts(refPaper)
+                let sentence = rp.body.contains("See Figure~\\ref{fig:chips} and Figures~\\ref{fig:top} and~\\ref{fig:mine}, not Figure~\\ref{fig:nope}.")
+                let labels = rp.body.contains("\\caption{Chips.}\\label{fig:chips}") && rp.body.contains("\\label{fig:chips-2}") && rp.banners.first?.contains("\\label{fig:top}") == true
+                let refs = WritingMarkup.markup("A @fig:chips, [@smith2020a] @Fig:X.").figureRefs.map { $0.name }
+                print("SELFTEST figure refs: \(list) | \(sentence) \(labels) \(PaperTeX.cleanFigureName("My Pic!")) | \(refs) \(Writing.citations("A @fig:chips and @smith2020a.").order) (expect [\"top 1\", \"chips 2\", \"mine 3\", \"chips-2 4\"] | true true my-pic | [\"chips\", \"x\"] [\"smith2020a\"])")
+            }
+            // 2.33: {.previous} {.next}: the settings; marked paragraphs and where shifted figures are written; paper.aux read;
+            // 2.35: the page each is pinned to (a page before or after), and in the second typesetting they're pinned, numbers kept
+            do {
+                let lay = PaperTeX.Layout(settings: "{.wide .previous}"), lay2 = PaperTeX.Layout(settings: "{width=50% .next}")
+                let mp = "# T\n\nOne.\n\n![A.](Figures/a.png){.next}\n\nTwo.\n\nThree.\n\n![B.](Figures/b.png){.wide .previous}\n\nFour.\n\n![C.](Figures/c.png){.previous}\n"
+                let pp = PaperTeX.parts(mp, marks: PaperTeX.Marks())
+                let shifts = pp.shifted.map { "\($0.name) \($0.shift) \($0.wide) \($0.spot)" }
+                let aux = "\\relax\n\\pdfsearchblock{0}{1}\n\\pdfsearchblock{1}{1}\n\\pdfsearchblock{2}{2}\n\\pdfsearchblock{3}{3}\n\\newlabel{fig:a}{{1}{1}{A.}{figure.caption.1}{}}\n\\newlabel{fig:b}{{2}{4}{B.}{figure.caption.2}{}}\n\\newlabel{fig:c}{{3}{1}{C.}{figure.caption.3}{}}\n"
+                let rep = PaperTeX.pageReport(aux: aux)
+                let plan = PaperTeX.moves(pp.shifted, report: rep)
+                let pp2 = PaperTeX.parts(mp, marks: PaperTeX.Marks(pins: plan.moves))
+                let placed = pp2.pinned.count == 2 && pp2.pinned[0].contains("\\begin{pdfsearchpinned}{2}{t}{left}{a}")
+                    && pp2.pinned[1].contains("\\begin{pdfsearchpinned}{3}{t}{wide}{b}") && !pp2.body.contains("Figures/a.png")
+                    && pp2.body.components(separatedBy: "\\begin{figure}").count - 1 == 1
+                print("SELFTEST figure pages: \(lay.shift) \(lay.settings) \(lay2.settings) | \(pp.paragraphs) \(shifts) | \(rep.paragraphs.count) \(rep.figures["b"].map { "\($0.number) \($0.page)" } ?? "-") | \(plan.moves.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }) \(plan.notes) | \(placed) \(pp2.pinned.joined().contains("\\setcounter{figure}{1}\\caption{B.}")) (expect -1 {.wide .previous} {.next width=50%} | 4 [\"a 1 false 1\", \"b -1 true 3\", \"c -1 false 4\"] | 4 2 4 | [\"a 2\", \"b 3\"] [\"Figure 3 is already on page 1\"] | true true)")
+            }
+            // 2.35: {page=N}: the settings; pinned figures right after \maketitle, held by the preamble's LaTeX, numbers as
+            // written; notes for one not on its page, and one pinned past the end
+            do {
+                let pl = PaperTeX.Layout(settings: "{page=4 .bottom .right width=50%}"), bad = PaperTeX.Layout(settings: "{page=0 .wide page=x}")
+                let pinPaper = "# T\n\nOne.\n\n![A.](Figures/a.png)\n\nTwo.\n\n![B.](Figures/b.png){.wide page=3}\n\n![C.](Figures/c.png){page=2 .right .bottom}\n"
+                let doc = PaperTeX.document(paper: pinPaper, template: "\\documentclass{article}\n\\begin{document}\n")
+                let pp = PaperTeX.parts(pinPaper)
+                let title = doc.range(of: "\\maketitle"), pinAt = doc.range(of: "\\begin{pdfsearchpinned}{3}{t}{wide}{b}"), one = doc.range(of: "One.")
+                let order = title != nil && pinAt != nil && one != nil && title!.lowerBound < pinAt!.lowerBound && pinAt!.lowerBound < one!.lowerBound
+                    && doc.contains("\\begin{pdfsearchpinned}{2}{b}{right}{c}")
+                let rep = PaperTeX.pageReport(aux: "\\newlabel{fig:b}{{2}{3}{B.}{x}{}}\n\\newlabel{fig:c}{{3}{4}{C.}{x}{}}\n")
+                let notes = PaperTeX.pinNotes(pp.pins, report: rep, pages: 5)
+                let far = PaperTeX.pinNotes([PaperTeX.Pin(name: "c", number: 3, page: 9, wide: false, asked: true)], report: rep, pages: 5)
+                print("SELFTEST figure pins: \(pl.page ?? 0) \(pl.right) \(pl.place.rawValue) \(pl.settings) \(bad.unknown) | \(pp.pins.map { "\($0.name) \($0.page) \($0.number ?? 0)" }) \(order) \(doc.contains("\\AddToHook{shipout/after}")) \(doc.contains("\\setcounter{figure}{0}\\caption{A.}")) | \(notes.joined(separator: " / ")) | \(far.joined(separator: " / ")) (expect 4 true bottom {.bottom page=4 .right width=50%} [\"page=0\", \"page=x\"] | [\"b 3 2\", \"c 2 3\"] true true true | Figure 3 is pinned to page 2 but is on page 4: there wasn't room for it there | Figure 3 is pinned to page 9, but the paper has 5 pages: it's at the end, on page 4)")
+            }
+            // 2.31: Duplicate Paper: a paper in its own folder is copied with its folder, its file renamed; the original stays;
+            // a name that's taken copies nothing; a loose note is copied beside itself
+            do {
+                let fm = FileManager.default
+                let d = NSTemporaryDirectory() + "pdfsearch-duplicate-selftest-" + UUID().uuidString
+                try? fm.createDirectory(atPath: d + "/My Paper/Figures", withIntermediateDirectories: true)
+                let body = "# A Title\n\nText.\n"
+                try? body.write(toFile: d + "/My Paper/My Paper.md", atomically: true, encoding: .utf8)
+                try? Data([137, 80, 78, 71]).write(to: URL(fileURLWithPath: d + "/My Paper/Figures/a.png"))
+                try? "loose".write(toFile: d + "/Loose.md", atomically: true, encoding: .utf8)
+                var dup = "", same = false, fig = false, noOld = false, taken = false, loose = ""
+                if let c = try? PaperCopy.copy(d + "/My Paper/My Paper.md", as: "My Paper (long)", inFolder: true) {
+                    dup = (c as NSString).deletingPathExtension.replacingOccurrences(of: d + "/", with: "")
+                    same = (try? String(contentsOfFile: c, encoding: .utf8)) == body
+                    fig = fm.fileExists(atPath: d + "/My Paper (long)/Figures/a.png")
+                    noOld = !fm.fileExists(atPath: d + "/My Paper (long)/My Paper.md")
+                }
+                let kept = (try? String(contentsOfFile: d + "/My Paper/My Paper.md", encoding: .utf8)) == body
+                    && fm.fileExists(atPath: d + "/My Paper/Figures/a.png")
+                do { _ = try PaperCopy.copy(d + "/My Paper/My Paper.md", as: "My Paper (long)", inFolder: true) } catch is PaperCopy.Taken { taken = true } catch {}
+                if let c = try? PaperCopy.copy(d + "/Loose.md", as: "Loose 2", inFolder: false) { loose = (c as NSString).lastPathComponent }
+                var day = DateComponents()
+                day.year = 2026; day.month = 12; day.day = 17; day.hour = 12
+                let when = Calendar(identifier: .gregorian).date(from: day) ?? Date()
+                print("SELFTEST duplicate: \(dup) \(same) \(fig) \(noOld) \(kept) | taken=\(taken) | \(loose) | \(PaperCopy.suggestedName("My Paper", on: when)) (expect My Paper (long)/My Paper (long) true true true true | taken=true | Loose 2.md | My Paper (17 Dec 2026))")
+                try? fm.removeItem(atPath: d)
+            }
             // the real route: the template in Writing/Templates, typeset with the Mac's typesetter (Tectonic fetches its files the first time)
             let tpls = PaperPreview.findTemplates()
             if let t = tpls.first {
@@ -5688,12 +6215,30 @@ enum SelfTest {
                    let png = rep.representation(using: .png, properties: [:]) {
                     try? png.write(to: URL(fileURLWithPath: dir + "/Figures/test picture.png"))
                 }
-                let withFigure = paper + "![A test *figure*](<Figures/test picture.png>)\n"
+                let withFigure = paper + "![A test *figure*](<Figures/test picture.png>)\n![Across both columns](<Figures/test picture.png>){.wide .bottom}\n"
                 let r = PaperPreview.typeset(paper: withFigure, template: t, paperDir: dir, in: NSTemporaryDirectory() + "pdfsearch-preview-selftest")
                 let tex = (try? String(contentsOfFile: NSTemporaryDirectory() + "pdfsearch-preview-selftest/paper.tex", encoding: .utf8)) ?? ""
                 print("SELFTEST figures: \(tex.contains("\\includegraphics[width=\\columnwidth,height=0.4\\textheight,keepaspectratio]{pictures/Figures-test-picture.png}")) \(tex.contains("\\caption{A test \\emph{figure}}")) \(FigureShelf.numbers(in: "a\n![x](Figures/b.png) ![y](Figures/a.png)\n![](Figures/b.png)")) \(Writing.figureMarkdown("my pic.png")) (expect true true [\"b.png\": 1, \"a.png\": 2] in any order, ![Caption](<Figures/my pic.png>))")
+                // 2.33: {.next} for real: the figure lands a page later than without it
+                let fill = (1...16).map { "Paragraph \($0). " + String(repeating: "Words that fill the page so that the paper runs to several pages. ", count: 10) }
+                func moving(_ setting: String) -> String {
+                    "# Moving\n\n" + fill[0...1].joined(separator: "\n\n") + "\n\n![Moves on](<Figures/test picture.png>)" + setting + "\n\n" + fill[2...].joined(separator: "\n\n") + "\n"
+                }
+                let pw = NSTemporaryDirectory() + "pdfsearch-preview-selftest-pages"
+                func landed() -> Int {
+                    PaperTeX.pageReport(aux: (try? String(contentsOfFile: pw + "/paper.aux", encoding: .utf8)) ?? "").figures["test-picture"]?.page ?? 0
+                }
+                let still = PaperPreview.typeset(paper: moving(""), template: t, paperDir: dir, in: pw)
+                let was = landed()
+                let later = PaperPreview.typeset(paper: moving("{.next}"), template: t, paperDir: dir, in: pw)
+                let now = landed()
+                print("SELFTEST preview pages: \(was) -> \(now) note=\(later.note ?? "none") problems=\(still.problem ?? "none") \(later.problem ?? "none") (expect N -> N+1 note=none problems=none none)")
+                // 2.35: {page=2} for real: written at the very end, printed on page 2
+                let pinnedLate = "# Pinned\n\n" + fill.joined(separator: "\n\n") + "\n\n![Pinned](<Figures/test picture.png>){page=2}\n"
+                let pinR = PaperPreview.typeset(paper: pinnedLate, template: t, paperDir: dir, in: pw)
+                print("SELFTEST preview pins: \(landed()) note=\(pinR.note ?? "none") problem=\(pinR.problem ?? "none") (expect 2 note=none problem=none)")
                 let pages = r.pdf.flatMap { PDFDocument(data: $0) }?.pageCount ?? 0
-                print("SELFTEST preview typeset: engine=\(PaperPreview.Engine.find()?.name ?? "none") templates=\(tpls.map { $0.name }) pages=\(pages) seconds=\(Int(Date().timeIntervalSince(started))) problem=\(r.problem ?? "none") (expect tectonic or latexmk, [NIME], 1 page, problem=none)")
+                print("SELFTEST preview typeset: engine=\(PaperPreview.Engine.find()?.name ?? "none") templates=\(tpls.map { $0.name }) pages=\(pages) seconds=\(Int(Date().timeIntervalSince(started))) problem=\(r.problem ?? "none") (expect tectonic or latexmk, [NIME], 1 or 2 pages, problem=none)")
             } else {
                 print("SELFTEST preview typeset: no template in \(PaperPreview.folder) (expect [NIME])")
             }
@@ -6098,6 +6643,107 @@ enum Marginalia {
 }
 
 /// The notes column beside the PDF: every highlight with its note, in page order.
+/// 2.28: the parking lot of the paper open in Writing, under the PDF in Reading (⌘4), with a bar above it that you
+/// drag to share the height between them: notes for your paper while you read, beside your highlights.
+/// The same text as the parking lot under the paper in Writing. Cite This Page (⌥⌘C, or the button on the bar)
+/// puts [@key, p. N] for the page on screen at its cursor.
+struct ReadingParkingLot: View {
+    @ObservedObject var viewer: Viewer
+    @ObservedObject private var w = Writing.shared
+    @ObservedObject private var lib = Library.shared
+
+    var body: some View {
+        Group {
+            if let p = w.current {
+                WritingEditor(path: p, pane: .lot, compact: true)
+                    .overlay {
+                        if w.lotEmpty {
+                            Text(verbatim: "The parking lot of “\(w.currentTitle ?? "")”: notes for your paper while you read. Press ⌥⌘C to cite the page you’re on.")
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.tertiary)
+                                .padding(20)
+                                .allowsHitTesting(false)
+                        }
+                    }
+            } else {
+                Text("Open a paper in Writing (⌘2): its parking lot shows here, for notes while you read.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .textBackgroundColor))
+            }
+        }
+        .onAppear {
+            lib.readingLotShown = true
+            w.lastPane = .lot
+            focus()
+        }
+        .onDisappear { lib.readingLotShown = false }
+        .onChange(of: lib.focusLotRequest) { _ in focus() }
+    }
+
+    /// The cursor into the parking lot (where it was), once it's on screen.
+    private func focus() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            guard let tv = Writing.shared.lotEditor, let win = tv.window else { return }
+            win.makeFirstResponder(tv)
+            tv.scrollRangeToVisible(tv.selectedRange())
+        }
+    }
+}
+
+/// The bar between the PDF and the parking lot in Reading: the paper's name, Cite This Page, and a handle you drag.
+struct ReadingLotBar: View {
+    @ObservedObject var viewer: Viewer
+    @Binding var split: Double
+    let room: Double
+    @ObservedObject private var w = Writing.shared
+    @ObservedObject private var lib = Library.shared
+    @State private var dragFrom: Double?
+    @State private var hovering = false
+    static let height: CGFloat = 26
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("Parking Lot").fontWeight(.semibold)
+            if let t = w.currentTitle { Text(verbatim: "· " + t).lineLimit(1).truncationMode(.middle) }
+            Spacer()
+            Capsule().fill(Color.secondary.opacity(0.45)).frame(width: 36, height: 4)
+            Spacer()
+            Button(viewer.pageLabel.isEmpty ? "Cite This Paper" : "Cite p. \(viewer.pageLabel)") { lib.citeThisPage() }
+                .buttonStyle(.link)
+                .disabled(viewer.path == nil || w.current == nil)
+                .help("Put [@key, p. \(viewer.pageLabel.isEmpty ? "N" : viewer.pageLabel)] for the page you're reading into the parking lot, at the cursor (⌥⌘C)")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .frame(height: ReadingLotBar.height)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .top) { Divider() }
+        .overlay(alignment: .bottom) { Divider() }
+        .contentShape(Rectangle())
+        .onHover { inside in
+            guard inside != hovering else { return }
+            hovering = inside
+            if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+        }
+        .onDisappear { if hovering { NSCursor.pop(); hovering = false } }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { v in
+                    let from = dragFrom ?? split
+                    if dragFrom == nil { dragFrom = from }
+                    split = max(0.1, min(0.9, from + Double(v.translation.height) / room))
+                }
+                .onEnded { _ in dragFrom = nil }
+        )
+        .help("The PDF above, the parking lot of the paper you're writing below. Drag to move the divider; ⌘4 hides it.")
+    }
+}
+
 struct MarginColumn: View {
     @ObservedObject var viewer: Viewer
     /// the Links panel instead of the notes
@@ -6697,6 +7343,8 @@ final class PaperPreview: ObservableObject {
     @Published private(set) var busy = false
     /// why the last try didn't work (the PDF showing, if any, is the one before)
     @Published private(set) var problem: String?
+    /// 2.33: a figure that couldn't go a page earlier or later, said plainly
+    @Published private(set) var note: String?
     @Published private(set) var templates: [PaperTemplate] = []
     @Published private(set) var templateName = ""
     @Published var chosen = UserDefaults.standard.string(forKey: "previewTemplate") ?? "" {
@@ -6736,7 +7384,7 @@ final class PaperPreview: ObservableObject {
             let list = PaperPreview.findTemplates()
             let t = list.first { $0.name == wanted } ?? list.first
             let r = t.map { PaperPreview.typeset(paper: paper, template: $0, paperDir: dir) }
-                ?? (nil, "No template yet. Put a conference template (a folder or .zip with its .tex and .cls files) in \(PaperPreview.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).")
+                ?? (nil, "No template yet. Put a conference template (a folder or .zip with its .tex and .cls files) in \(PaperPreview.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).", nil)
             let doc = r.pdf.flatMap { PDFDocument(data: $0) }
             DispatchQueue.main.async {
                 if list != self.templates { self.templates = list }
@@ -6746,6 +7394,7 @@ final class PaperPreview: ObservableObject {
                     self.pdfPath = path
                     self.pages = doc.pageCount
                     self.problem = nil
+                    self.note = r.note
                     self.last = stamp
                 } else {
                     if self.pdfPath != path { self.pdf = nil; self.pdfPath = path; self.pages = 0 }
@@ -6852,16 +7501,18 @@ final class PaperPreview: ObservableObject {
 
     /// The paper typeset in the template: the PDF, or why not. Runs the typesetter; call it off the main thread.
     /// `paperDir` is the paper's folder, where its pictures' paths start (Figures/…).
-    static func typeset(paper: String, template: PaperTemplate, paperDir: String?, in work: String = workFolder) -> (pdf: Data?, problem: String?) {
+    /// 2.33: typesets with each paragraph's page reported; when a figure has {.previous} or {.next}, typesets again with
+    /// that figure put before the paragraph on the page it should go on. `note` says which couldn't move.
+    static func typeset(paper: String, template: PaperTemplate, paperDir: String?, in work: String = workFolder) -> (pdf: Data?, problem: String?, note: String?) {
         guard let engine = Engine.find() else {
-            return (nil, "To show the paper as it will print, PDF Search needs a typesetter. In Terminal, run “brew install tectonic”.")
+            return (nil, "To show the paper as it will print, PDF Search needs a typesetter. In Terminal, run “brew install tectonic”.", nil)
         }
         let fm = FileManager.default
         do { try fm.createDirectory(atPath: work, withIntermediateDirectories: true) } catch {
-            return (nil, "Couldn't make the folder \(work): \(error.localizedDescription)")
+            return (nil, "Couldn't make the folder \(work): \(error.localizedDescription)", nil)
         }
         guard let tpl = (try? String(contentsOfFile: template.tex, encoding: .utf8)) ?? (try? String(contentsOfFile: template.tex, encoding: .isoLatin1)) else {
-            return (nil, "Couldn't read the template \(template.tex)")
+            return (nil, "Couldn't read the template \(template.tex)", nil)
         }
         // the template's own files (its .cls, .bst, .sty …), then library.bib
         let skip: Set<String> = ["tex", "pdf", "docx", "doc", "md", "txt", "zip", "log", "aux"]
@@ -6873,7 +7524,36 @@ final class PaperPreview: ObservableObject {
             copyIfChanged(from, to: work + "/" + f)
         }
         copyIfChanged(Paths.libraryBib, to: work + "/library.bib")
-        let tex = PaperTeX.document(paper: paper, template: tpl, bib: "library") { picture($0, paperDir: paperDir, work: work) }
+        let figure: (String) -> String? = { picture($0, paperDir: paperDir, work: work) }
+        func aux() -> PaperTeX.PageReport {
+            let a = (try? String(contentsOfFile: work + "/paper.aux", encoding: .utf8)) ?? (try? String(contentsOfFile: work + "/paper.aux", encoding: .isoLatin1)) ?? ""
+            return PaperTeX.pageReport(aux: a)
+        }
+        let first = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: PaperTeX.Marks(), figure: figure), engine: engine, work: work)
+        guard first.pdf != nil else { return (nil, first.problem, nil) }
+        func pageCount(_ d: Data?) -> Int { d.flatMap { PDFDocument(data: $0) }?.pageCount ?? 0 }
+        let firstParts = PaperTeX.parts(paper, marks: PaperTeX.Marks())
+        let shifts = firstParts.shifted
+        let before = aux()
+        // 2.35: pinned figures ({page=N}) are where they were asked to be, or say why not
+        let askedNotes = PaperTeX.pinNotes(firstParts.pins, report: before, pages: pageCount(first.pdf))
+        guard !shifts.isEmpty else { return (first.pdf, nil, askedNotes.isEmpty ? nil : askedNotes.joined(separator: ". ")) }
+        // 2.35: each {.previous}/{.next} figure pinned a page before or after where it is now, and typeset again
+        let plan = PaperTeX.moves(shifts, report: before)
+        guard !plan.moves.isEmpty else { return (first.pdf, nil, (askedNotes + plan.notes).joined(separator: ". ")) }
+        let marks = PaperTeX.Marks(pins: plan.moves)
+        let second = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: marks, figure: figure), engine: engine, work: work)
+        guard second.pdf != nil else {
+            return (first.pdf, nil, "Figures not moved a page: " + (second.problem ?? "the second typesetting didn't work"))
+        }
+        let after = aux()
+        let notes = PaperTeX.pinNotes(PaperTeX.parts(paper, marks: marks).pins, report: after, pages: pageCount(second.pdf)) + plan.notes
+        return (second.pdf, nil, notes.isEmpty ? nil : notes.joined(separator: ". "))
+    }
+
+    /// One typesetting of `tex` in `work`: the PDF, or why not.
+    private static func run(_ tex: String, engine: Engine, work: String) -> (pdf: Data?, problem: String?) {
+        let fm = FileManager.default
         let texPath = work + "/paper.tex", pdfPath = work + "/paper.pdf", outPath = work + "/typesetter.txt"
         do { try tex.write(toFile: texPath, atomically: true, encoding: .utf8) } catch {
             return (nil, "Couldn't write \(texPath): \(error.localizedDescription)")
@@ -6892,7 +7572,8 @@ final class PaperPreview: ObservableObject {
             p.arguments = ["-pdf", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "paper.tex"]
         case .tectonic(let tool):
             p.executableURL = URL(fileURLWithPath: tool)
-            p.arguments = ["--keep-logs", "--chatter", "minimal", "paper.tex"]
+            // 2.33: the .aux kept, for the pages of paragraphs and figures
+            p.arguments = ["--keep-logs", "--keep-intermediates", "--chatter", "minimal", "paper.tex"]
         }
         let out = FileHandle(forWritingAtPath: outPath)
         p.standardOutput = out ?? FileHandle.nullDevice
@@ -6918,13 +7599,9 @@ final class PaperPreview: ObservableObject {
         return (nil, problem(in: said, tex: tex))
     }
 
-    /// LaTeX reads PNG, JPEG and PDF pictures
-    static let pictureTypes: Set<String> = ["png", "jpg", "jpeg", "pdf"]
-
-    /// A picture copied into the typesetting folder under a name without spaces (other kinds made PNG first).
-    /// The name to give LaTeX, or nil if the file isn't there.
-    static func picture(_ path: String, paperDir: String?, work: String) -> String? {
-        let fm = FileManager.default
+    /// Where a picture's file is: its path from the paper's folder, or a file of the same name in the paper's Figures
+    /// folder. nil if there's neither. (The preview and the editor's orange for a missing picture both use it.)
+    static func pictureFile(_ path: String, paperDir: String?) -> String? {
         var tries: [String] = []
         if path.hasPrefix("/") { tries.append(path) }
         else if path.hasPrefix("~") { tries.append((path as NSString).expandingTildeInPath) }
@@ -6932,7 +7609,17 @@ final class PaperPreview: ObservableObject {
             tries.append(d + "/" + path)
             tries.append(d + "/Figures/" + (path as NSString).lastPathComponent)
         }
-        guard let from = tries.first(where: { fm.fileExists(atPath: $0) }) else { return nil }
+        return tries.first { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// LaTeX reads PNG, JPEG and PDF pictures
+    static let pictureTypes: Set<String> = ["png", "jpg", "jpeg", "pdf"]
+
+    /// A picture copied into the typesetting folder under a name without spaces (other kinds made PNG first).
+    /// The name to give LaTeX, or nil if the file isn't there.
+    static func picture(_ path: String, paperDir: String?, work: String) -> String? {
+        let fm = FileManager.default
+        guard let from = pictureFile(path, paperDir: paperDir) else { return nil }
         let ext = (from as NSString).pathExtension.lowercased()
         let rel = paperDir.map { from.hasPrefix($0 + "/") ? String(from.dropFirst($0.count + 1)) : from } ?? from
         var base = String((rel as NSString).deletingPathExtension.map { $0.isLetter || $0.isNumber ? $0 : "-" })
@@ -7052,6 +7739,14 @@ struct PreviewPane: View {
                         .truncationMode(.tail)
                         .help(problem)
                 } else if pv.pdf != nil, pv.pdfPath == w.current {
+                    // 2.33: a figure that couldn't go a page earlier or later
+                    if let n = pv.note {
+                        Text(n)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(n)
+                    }
                     Text(pv.pages == 1 ? "1 page" : "\(pv.pages) pages").monospacedDigit()
                 }
             }
@@ -7065,20 +7760,70 @@ struct PreviewPane: View {
     }
 }
 
-/// The typeset paper, fitted to the pane's width. A new version keeps the place you were reading.
+/// The typeset paper, fitted to the pane's width. A new version keeps the place you were reading, and the zoom.
+/// 2.34: the zoom is ours (`autoScales` off), as in Reading: with `autoScales` on, PDFKit fitted the page to the
+/// width again whenever the pane was laid out or a new version came in, so a pinch-zoom snapped back.
 struct PreviewPDFView: NSViewRepresentable {
     let data: Data
     let path: String
 
-    final class Coordinator { var data: Data?; var path: String? }
+    final class Coordinator {
+        var data: Data?
+        var path: String?
+        weak var view: PDFView?
+        /// the zoom chosen by pinching; nil = fitted to the pane's width
+        var userScale: CGFloat?
+        /// true while the zoom is set here (so it isn't taken as a pinch)
+        var settingScale = false
+        var observers: [NSObjectProtocol] = []
+        /// the preview on screen, for View ▸ Zoom to Fit (⌘0) in Writing
+        static weak var current: Coordinator?
+
+        /// The pinched zoom, or fitted to the width.
+        func applyScale() {
+            guard let v = view, v.document != nil else { return }
+            let s = userScale ?? v.scaleFactorForSizeToFit
+            guard s > 0 else { return }
+            settingScale = true
+            v.autoScales = false
+            if abs(v.scaleFactor - s) > 0.0001 { v.scaleFactor = s }
+            settingScale = false
+        }
+
+        deinit { observers.forEach { NotificationCenter.default.removeObserver($0) } }
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
+
+    /// View ▸ Zoom to Fit (⌘0) while writing: the preview fitted to the pane's width again.
+    static func zoomToFit() {
+        guard let c = Coordinator.current else { return }
+        c.userScale = nil
+        c.applyScale()
+    }
 
     func makeNSView(context: Context) -> PDFView {
         let v = PDFView()
-        v.autoScales = true
+        v.autoScales = false
         v.displayMode = .singlePageContinuous
         v.displaysPageBreaks = true
         v.backgroundColor = .underPageBackgroundColor
+        let c = context.coordinator
+        c.view = v
+        Coordinator.current = c
+        // the place it was left at, if it's coming back (its zoom too)
+        if let p = PaperPreview.shared.place, !p.fits { c.userScale = p.scale }
+        let nc = NotificationCenter.default
+        // any zoom not set here is a pinch: keep it
+        c.observers.append(nc.addObserver(forName: .PDFViewScaleChanged, object: v, queue: nil) { [weak c] _ in
+            guard let c = c, !c.settingScale, let v = c.view, v.window != nil, v.document != nil else { return }
+            c.userScale = v.scaleFactor
+        })
+        // while not zoomed, the page stays fitted to the width when the pane changes size
+        v.postsFrameChangedNotifications = true
+        c.observers.append(nc.addObserver(forName: NSView.frameDidChangeNotification, object: v, queue: nil) { [weak c] _ in
+            guard let c = c, c.userScale == nil else { return }
+            c.applyScale()
+        })
         return v
     }
 
@@ -7088,29 +7833,35 @@ struct PreviewPDFView: NSViewRepresentable {
         // the place: the page and the point at the top of the view, if it's the same paper
         // (or, when the pane has just come back, where it was when it went away)
         var keep: PreviewPlace?
-        if c.path == path { keep = PreviewPDFView.place(of: v, path: path) }
+        if c.path == path { keep = PreviewPDFView.place(of: v, path: path, fits: c.userScale == nil) }
         else if c.path == nil, let p = PaperPreview.shared.place, p.path == path { keep = p }
         c.data = data
         c.path = path
+        c.settingScale = true
         v.document = doc
+        c.settingScale = false
+        c.applyScale()
         guard let k = keep, doc.pageCount > 0, let pg = doc.page(at: min(k.page, doc.pageCount - 1)) else { return }
         let dest = PDFDestination(page: pg, at: k.point)
-        let go = {
-            if !k.fits { v.autoScales = false; v.scaleFactor = k.scale }
+        let go = { [weak c] in
+            c?.applyScale()
             v.go(to: dest)
         }
         go()
         for delay in [0.05, 0.3] { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: go) }
     }
 
-    /// Going away (back to Reading, or the preview hidden): kept, so it comes back at the same place.
+    /// Going away (back to Reading, or the preview hidden): kept, so it comes back at the same place and zoom.
     static func dismantleNSView(_ v: PDFView, coordinator: Coordinator) {
-        if let p = coordinator.path, let place = place(of: v, path: p) { PaperPreview.shared.place = place }
+        if let p = coordinator.path, let place = place(of: v, path: p, fits: coordinator.userScale == nil) {
+            PaperPreview.shared.place = place
+        }
+        if Coordinator.current === coordinator { Coordinator.current = nil }
     }
 
-    static func place(of v: PDFView, path: String) -> PreviewPlace? {
+    static func place(of v: PDFView, path: String, fits: Bool) -> PreviewPlace? {
         guard let doc = v.document, let dest = v.currentDestination, let pg = dest.page else { return nil }
-        return PreviewPlace(path: path, page: doc.index(for: pg), point: dest.point, fits: v.autoScales, scale: v.scaleFactor)
+        return PreviewPlace(path: path, page: doc.index(for: pg), point: dest.point, fits: fits, scale: v.scaleFactor)
     }
 }
 
@@ -7130,7 +7881,8 @@ struct PreviewPlace {
 /// No guessing: the first heading is the title, a heading called Abstract or Keywords fills that part of the
 /// template, every other heading is a section, and [@key] is \citep, @key \citet. Each line is a paragraph,
 /// as a word processor writes them (one line per paragraph, a tab at the start). A picture, ![Caption](Figures/x.png), is a figure
-/// placed after its paragraph. Tables are left out for now.
+/// placed after its paragraph; settings after it, {.wide .bottom width=70%}, say how wide and where (`Layout`).
+/// Tables are left out for now.
 enum PaperTeX {
     /// The paper's parts, ready for the template.
     struct Parts: Equatable {
@@ -7141,6 +7893,43 @@ enum PaperTeX {
         var acks = ""
         var cites = false
         var figures = 0
+        var banners: [String] = []  // {.banner}: teaser figures, put before \\maketitle so they sit under the title on page 1
+        var wideBottom = false      // a figure across both columns at the bottom of a page: needs stfloats
+        var here = false            // a figure "here": needs float's [H]
+        // 2.33, with marks (Preview): the body's paragraphs are marked 0, 1, 2 … so the typesetter reports their pages
+        var paragraphs = 0
+        var shifted: [FigureShift] = []     // figures with {.previous} or {.next}
+        // 2.35: pinned figures ({page=N}, and in Preview's second typesetting the .previous/.next ones): their LaTeX, put
+        // right after \maketitle and held back there until their page comes (see `pinsTeX`); and what was asked of each
+        var pinned: [String] = []
+        var pins: [Pin] = []
+    }
+
+    /// 2.35: a figure pinned to a page: its name (as in paper.aux), its number as written, the page asked, and whether it
+    /// was asked in the paper (page=N) or made from .previous/.next for Preview's second typesetting.
+    struct Pin: Equatable {
+        let name: String
+        let number: Int?
+        let page: Int
+        let wide: Bool
+        let asked: Bool
+    }
+
+    /// 2.33: a figure to be put a page earlier (-1) or later (+1); `spot`: the marked paragraph it comes before, as written.
+    struct FigureShift: Equatable {
+        let name: String
+        let shift: Int
+        let wide: Bool
+        let spot: Int
+    }
+
+    /// 2.33: for Preview. Each body paragraph is marked (\pdfsearchmark{k}: its page goes into paper.aux), every captioned
+    /// figure keeps the number it has in the text (so a moved one isn't renumbered), and the figures in `moves`
+    /// (name → paragraph k) are put just before paragraph k instead of where they're written.
+    struct Marks: Equatable {
+        /// 2.35: figures pinned to a page (name → page) for this typesetting: the .previous/.next ones, at a page
+        /// before or after where the first typesetting put them
+        var pins: [String: Int] = [:]
     }
 
     // MARK: blocks
@@ -7173,7 +7962,7 @@ enum PaperTeX {
 
     /// The paper (the top half in Writing, without its parking lot) as the template's parts.
     /// `figure` gives the name to use for a picture's file in the .tex (nil: it's missing).
-    static func parts(_ paper: String, figure: (String) -> String? = { $0 }) -> Parts {
+    static func parts(_ paper: String, marks: Marks? = nil, figure: (String) -> String? = { $0 }) -> Parts {
         var text = paper.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         text = comment.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
         let lines = text.components(separatedBy: "\n")
@@ -7204,15 +7993,48 @@ enum PaperTeX {
         }
         func inl(_ s: String) -> String { let r = inline(s); if r.cites { cites = true }; return r.tex }
         var figureCount = 0
+        var usedNames: [String: Int] = [:]      // 2.32: figure names for @fig: references, in the order written
+        var wideBottom = false, here = false
+        // 2.33 (marks): paragraph marks, figures' numbers as written, moved figures
+        var inBody: Bool { if case .section = where_ { return true }; return false }
+        var marked: [Int] = []                  // where in `body` each marked paragraph starts
+        var pendingShifts: [(name: String, shift: Int, wide: Bool)] = []
+        let captioned = PaperTeX.pictures(in: text).filter { !$0.caption.trimmingCharacters(in: .whitespaces).isEmpty }
+        // 2.35: a pinned figure is set apart from where it's written, so every captioned figure keeps its number as written
+        let numbered = marks != nil || PaperTeX.pictures(in: text).contains { $0.layout.pinned }
+        let bannerTotal = captioned.filter { $0.layout.place == .banner }.count
+        var bannersSoFar = 0, othersSoFar = 0
         // a line's pictures taken out of it, as figures to put after it
         func pictures(_ s: String) -> (rest: String, figures: [String]) {
             let found = PaperTeX.pictures(in: s)
             guard !found.isEmpty else { return (s, []) }
             var rest = s as NSString
             for f in found.reversed() { rest = rest.replacingCharacters(in: f.range, with: "") as NSString }
-            let figs = found.map { f -> String in
+            var figs: [String] = []
+            for f in found {
                 figureCount += 1
-                return figureTeX(caption: f.caption, file: figure(f.path), path: f.path, inl: inl)
+                if f.layout.wide && f.layout.place == .bottom { wideBottom = true }
+                if !f.layout.wide && f.layout.place == .here { here = true }
+                let name = nextFigureName(f, &usedNames)
+                // 2.33: with marks, a captioned figure's number is set to the one it has in the text (banners first)
+                var number: Int?
+                if numbered, !f.caption.trimmingCharacters(in: .whitespaces).isEmpty {
+                    if f.layout.place == .banner { bannersSoFar += 1; number = bannersSoFar } else { othersSoFar += 1; number = bannerTotal + othersSoFar }
+                }
+                // 2.35: pinned: page=N as written, or a page Preview worked out for .previous/.next
+                let asked = f.layout.place == .banner ? nil : f.layout.page
+                let pinPage = asked ?? (inBody && f.layout.place != .banner ? marks?.pins[name] : nil)
+                let tex = figureTeX(caption: f.caption, file: figure(f.path), path: f.path, layout: f.layout, label: name, number: number,
+                                    pin: pinPage, inl: inl)
+                if f.layout.place == .banner { p.banners.append(tex); continue }
+                if let pg = pinPage {
+                    p.pinned.append(tex)
+                    p.pins.append(Pin(name: name, number: number, page: pg, wide: f.layout.wide, asked: asked != nil))
+                    if asked == nil, marks != nil, inBody, f.layout.shift != 0 { pendingShifts.append((name, f.layout.shift, f.layout.wide)) }
+                    continue
+                }
+                if marks != nil, inBody, f.layout.shift != 0 { pendingShifts.append((name, f.layout.shift, f.layout.wide)) }
+                figs.append(tex)
             }
             return ((rest as String).trimmingCharacters(in: .whitespaces), figs)
         }
@@ -7227,7 +8049,12 @@ enum PaperTeX {
         }
         titleTaken = false
         sawText = false
+        func settleShifts() {
+            for s in pendingShifts { p.shifted.append(FigureShift(name: s.name, shift: s.shift, wide: s.wide, spot: marked.count)) }
+            pendingShifts = []
+        }
         for raw in lines {
+            settleShifts()
             if code {
                 if raw.trimmingCharacters(in: .whitespaces).hasPrefix("```") { add("\\end{verbatim}"); code = false }
                 else { add(raw) }
@@ -7278,11 +8105,22 @@ enum PaperTeX {
             close()
             // one line, one paragraph (its pictures after it)
             let pic = pictures(trimmed)
-            if !pic.rest.isEmpty { add(inl(pic.rest)); add("") }
+            if !pic.rest.isEmpty {
+                // 2.33: marked, so the typesetter reports the page it starts on
+                if marks != nil, inBody {
+                    marked.append(body.count)
+                    add("\\leavevmode\\pdfsearchmark{\(marked.count - 1)}" + inl(pic.rest))
+                } else {
+                    add(inl(pic.rest))
+                }
+                add("")
+            }
             for f in pic.figures { add(f); add("") }
         }
         if code { add("\\end{verbatim}") }
         close()
+        settleShifts()
+        p.paragraphs = marked.count
 
         func joined(_ a: [String]) -> String {
             var s = a.joined(separator: "\n")
@@ -7298,6 +8136,8 @@ enum PaperTeX {
         p.acks = joined(acks)
         p.cites = cites
         p.figures = figureCount
+        p.wideBottom = wideBottom
+        p.here = here
         return p
     }
 
@@ -7328,20 +8168,35 @@ enum PaperTeX {
     }
 
     /// The whole .tex: the template's preamble, then the paper. `bib` is the bibliography file's name without .bib.
-    static func document(paper: String, template: String, bib: String = "library", figure: (String) -> String? = { $0 }) -> String {
+    static func document(paper: String, template: String, bib: String = "library", marks: Marks? = nil, figure: (String) -> String? = { $0 }) -> String {
         let t = preamble(template)
-        let p = parts(paper, figure: figure)
+        let p = parts(paper, marks: marks, figure: figure)
         var out = t.preamble
         if !out.hasSuffix("\n") { out += "\n" }
+        if marks != nil {
+            // 2.33: \pdfsearchmark{k} writes "\pdfsearchblock{k}{page}" to paper.aux when its page is printed
+            out += "\\makeatletter\\providecommand\\pdfsearchblock[2]{}\\def\\pdfsearchmark#1{\\protected@write\\@auxout{}{\\string\\pdfsearchblock{#1}{\\thepage}}}\\makeatother\n"
+        }
         if p.figures > 0 {
             // pictures: graphicx (acmart has it already), and acmart's \Description for templates without it
             out += "\\usepackage{graphicx}\n\\providecommand\\Description[2][]{}\n"
+        }
+        // .here needs [H] (float); .wide .bottom needs stfloats (LaTeX alone puts two-column figures only at the top)
+        if p.here { out += "\\usepackage{float}\n" }
+        if p.wideBottom { out += "\\usepackage{stfloats}\n" }
+        if !p.pinned.isEmpty { out += pinsTeX }
+        if !p.banners.isEmpty {
+            // acmart/nimeart have teaserfigure; elsewhere a banner is a two-column figure at the top
+            out += "\\makeatletter\\@ifundefined{teaserfigure}{\\newenvironment{teaserfigure}{\\begin{figure*}[t]}{\\end{figure*}}}{}\\makeatother\n"
         }
         out += "\\begin{document}\n\n"
         out += "\\title{\(p.title.isEmpty ? "Untitled" : p.title)}\n\n"
         if !p.abstract.isEmpty { out += "\\begin{abstract}\n\(p.abstract)\n\\end{abstract}\n\n" }
         if !p.keywords.isEmpty { out += "\\keywords{\(p.keywords)}\n\n" }
+        for b in p.banners { out += b + "\n\n" }
         out += "\\maketitle\n\n"
+        // 2.35: pinned figures, built here and held back until their page
+        for f in p.pinned { out += f + "\n\n" }
         out += p.body + "\n\n"
         if !p.acks.isEmpty { out += "\\begin{acks}\n\(p.acks)\n\\end{acks}\n\n" }
         if p.cites { out += "\\bibliographystyle{\(t.bibStyle)}\n\\bibliography{\(bib)}\n\n" }
@@ -7351,17 +8206,139 @@ enum PaperTeX {
 
     // MARK: pictures
 
-    /// ![caption](path), ![caption](<path with spaces>), ![caption](path "title"), and Obsidian's ![[file]].
+    /// ![caption](path), ![caption](<path with spaces>), ![caption](path "title"), and Obsidian's ![[file]],
+    /// each with its settings after it if it has any: {.wide .bottom width=70%}.
     private static let pictureRe = try! NSRegularExpression(
-        pattern: "!\\[((?:[^\\[\\]\\n]|\\[[^\\[\\]\\n]*\\])*)\\]\\((?:<([^>\\n]+)>|([^()\\s]+))(?:\\s+\"[^\"\\n]*\")?\\)|!\\[\\[([^\\[\\]|\\n]+)(?:\\|[^\\]\\n]*)?\\]\\]")
+        pattern: "(?:!\\[((?:[^\\[\\]\\n]|\\[[^\\[\\]\\n]*\\])*)\\]\\((?:<([^>\\n]+)>|([^()\\s]+))(?:\\s+\"[^\"\\n]*\")?\\)|!\\[\\[([^\\[\\]|\\n]+)(?:\\|[^\\]\\n]*)?\\]\\])(?:[ \\t]*(\\{[^{}\\n]*\\}))?")
 
-    struct Picture: Equatable {
-        let range: NSRange
-        let caption: String
-        let path: String
+    /// Where a figure goes and how wide it is, from the settings in braces after the picture:
+    /// .wide (across both columns), .top .bottom .here .page (where on the page), width=70% (of the column,
+    /// or of the page when wide). With no settings, LaTeX places it, a column wide.
+    struct Layout: Equatable {
+        /// .banner: the template's teaser figure, across the top of page 1 under the title (before \\maketitle).
+        enum Place: String, CaseIterable { case auto = "", top, bottom, here, page, banner }
+        var wide = false
+        var place: Place = .auto
+        var width: Int?                 // percent, 1–100
+        /// 2.33: {.previous} -1, {.next} +1: a page earlier or later than LaTeX would put it (the line stays where it is)
+        var shift = 0
+        /// 2.35: {page=4}: printed on page 4, whatever else moves (pinned); at the top unless .bottom. {.right}: in the
+        /// right-hand column of that page (a one-column figure; the left is the default). A page wins over .previous/.next.
+        var page: Int?
+        var right = false
+        /// Pinned to a page: page=N on anything but a banner
+        var pinned: Bool { page != nil && place != .banner }
+        var others: [String] = []       // kept as they are: Pandoc's #fig:id and key=value settings
+        var unknown: [String] = []      // words PDF Search doesn't know (orange in the editor); kept too
+
+        init() {}
+
+        /// From "{.wide .bottom width=70%}" (the braces are optional; commas between settings are fine).
+        init(settings: String) {
+            var t = settings.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("{") { t.removeFirst() }
+            if t.hasSuffix("}") { t.removeLast() }
+            let words = t.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "," }).map(String.init)
+            for w in words {
+                let low = w.lowercased()
+                let name = low.hasPrefix(".") ? String(low.dropFirst()) : low
+                if ["wide", "full", "span"].contains(name) { wide = true; continue }
+                if ["column", "narrow"].contains(name) { wide = false; continue }
+                if let p = Place(rawValue: name), p != .auto { place = p; continue }
+                if name == "teaser" { place = .banner; continue }
+                if ["next", "later"].contains(name) { shift = 1; continue }
+                if ["previous", "prev", "earlier"].contains(name) { shift = -1; continue }
+                // 2.35: page=4 (also page:4), .right, .left
+                if name.hasPrefix("page=") || name.hasPrefix("page:") {
+                    if let n = Int(name.dropFirst(5)), (1...999).contains(n) { page = n } else { unknown.append(w) }
+                    continue
+                }
+                if name == "right" { right = true; continue }
+                if name == "left" { right = false; continue }
+                if name.hasPrefix("width=") {
+                    if let n = Layout.percent(String(name.dropFirst(6))) { width = n } else { unknown.append(w) }
+                    continue
+                }
+                if w.hasPrefix("#") || (w.contains("=") && !w.hasPrefix(".")) { others.append(w); continue }
+                unknown.append(w)
+            }
+            if place == .banner { wide = true }     // a banner is always across the page
+        }
+
+        /// "70%", "70" or "0.7" as 70; nil if it isn't a sensible width.
+        static func percent(_ s: String) -> Int? {
+            var v = s.trimmingCharacters(in: .whitespaces)
+            var pct = false
+            if v.hasSuffix("%") { v.removeLast(); pct = true }
+            guard let d = Double(v), d > 0 else { return nil }
+            let n = (!pct && d <= 1) ? d * 100 : d
+            guard n <= 100 else { return nil }
+            return max(1, Int(n.rounded()))
+        }
+
+        /// The settings as written after the picture, "{.wide .bottom width=70%}", or "" when there are none.
+        var settings: String {
+            var w: [String] = []
+            if wide && place != .banner { w.append(".wide") }
+            if place != .auto { w.append("." + place.rawValue) }
+            if let n = page { w.append("page=\(n)") }
+            if right { w.append(".right") }
+            if shift > 0 { w.append(".next") } else if shift < 0 { w.append(".previous") }
+            if let n = width { w.append("width=\(n)%") }
+            w += others + unknown
+            return w.isEmpty ? "" : "{" + w.joined(separator: " ") + "}"
+        }
+
+        /// LaTeX's placement for it. A wide figure can't go "here": it goes at the top of a page instead.
+        var placement: String {
+            switch place {
+            case .auto: return wide ? "tp" : "tbp"
+            case .top: return "!t"
+            case .bottom: return "!b"
+            case .here: return wide ? "!t" : "H"
+            case .page: return "p"
+            case .banner: return ""     // not a float: the template puts it under the title
+            }
+        }
+
+        /// In plain words, for the editor: "Both columns, at the bottom of a page, 70% wide".
+        var summary: String {
+            if place == .banner {
+                return "A banner across the top of page 1, under the title" + (width.map { ", \($0)% wide" } ?? "")
+            }
+            var s = wide ? "Both columns" : "One column"
+            // 2.35: pinned to a page
+            if let n = page {
+                s += (!wide && right ? ", in the right-hand column" : "") + (place == .bottom ? ", at the bottom of page \(n)" : ", at the top of page \(n)")
+                if let w = width { s += ", \(w)% wide" }
+                return s
+            }
+            switch place {
+            case .auto: s += ", placed by LaTeX"
+            case .top: s += ", at the top of a page"
+            case .bottom: s += ", at the bottom of a page"
+            case .here: s += wide ? ", at the top of a page (a figure across both columns can't go mid-page)" : ", right here in the text"
+            case .page: s += ", on a page of its own"
+            case .banner: break
+            }
+            if shift > 0 { s += ", a page later than LaTeX would put it" } else if shift < 0 { s += ", a page earlier than LaTeX would put it" }
+            if let n = width { s += ", \(n)% wide" }
+            return s
+        }
     }
 
-    /// The pictures in a line, in order.
+    struct Picture: Equatable {
+        let range: NSRange          // the whole picture, its settings included
+        let caption: String
+        let path: String
+        var captionRange = NSRange(location: NSNotFound, length: 0)
+        var pathRange = NSRange(location: NSNotFound, length: 0)
+        var settingsRange = NSRange(location: NSNotFound, length: 0)    // "{…}", if it has settings
+        var bodyEnd = 0             // where the picture ends and any settings begin
+        var layout = Layout()
+    }
+
+    /// The pictures in a line (or a whole text), in order.
     static func pictures(in line: String) -> [Picture] {
         let ns = line as NSString
         return pictureRe.matches(in: line, range: NSRange(location: 0, length: ns.length)).map { m in
@@ -7369,26 +8346,263 @@ enum PaperTeX {
             let wiki = g(4)
             var path = wiki.isEmpty ? (g(2).isEmpty ? g(3) : g(2)) : wiki.trimmingCharacters(in: .whitespaces)
             path = path.removingPercentEncoding ?? path
-            return Picture(range: m.range, caption: wiki.isEmpty ? g(1) : "", path: path)
+            var p = Picture(range: m.range, caption: wiki.isEmpty ? g(1) : "", path: path)
+            p.captionRange = wiki.isEmpty ? m.range(at: 1) : NSRange(location: NSNotFound, length: 0)
+            p.pathRange = [4, 2, 3].map { m.range(at: $0) }.first { $0.location != NSNotFound } ?? p.pathRange
+            p.settingsRange = m.range(at: 5)
+            if p.settingsRange.location != NSNotFound {
+                p.layout = Layout(settings: g(5))
+                // the end of "…)" or "…]]": the settings and any space before them come after it
+                var end = p.settingsRange.location
+                while end > m.range.location, [32, 9].contains(ns.character(at: end - 1)) { end -= 1 }
+                p.bodyEnd = end
+            } else {
+                p.bodyEnd = NSMaxRange(m.range)
+            }
+            return p
         }
     }
 
-    /// A picture as a figure: as wide as the column (never taller than 40% of the page), its caption under it.
-    /// `file` is the name LaTeX finds it by; nil when the picture's file isn't there.
-    private static func figureTeX(caption: String, file: String?, path: String, inl: (String) -> String) -> String {
-        var out = "\\begin{figure}[tbp]\n\\centering\n"
-        if let f = file {
-            out += "\\includegraphics[width=\\columnwidth,height=0.4\\textheight,keepaspectratio]{\(f)}\n"
+    /// A picture's settings changed (right-click ▸ Both Columns, Bottom of Page …): what to replace in `text`, and with what.
+    /// Ranges are `text`'s, which must be the text the picture was found in.
+    static func relayout(_ p: Picture, _ change: (inout Layout) -> Void) -> (range: NSRange, with: String) {
+        var l = p.layout
+        change(&l)
+        let s = l.settings
+        if p.settingsRange.location != NSNotFound {
+            let r = NSRange(location: p.bodyEnd, length: NSMaxRange(p.settingsRange) - p.bodyEnd)
+            return (r, s)
+        }
+        return (NSRange(location: p.bodyEnd, length: 0), s)
+    }
+
+    // MARK: a page earlier or later (2.33): {.previous} {.next}
+
+    /// What the typesetter wrote in paper.aux: the page each marked paragraph starts on, and each captioned
+    /// figure's number and page (from its \label).
+    struct PageReport: Equatable {
+        struct Figure: Equatable { let number: String; let page: Int }
+        var paragraphs: [Int: Int] = [:]
+        var figures: [String: Figure] = [:]
+    }
+
+    private static let blockAux = try! NSRegularExpression(pattern: "\\\\pdfsearchblock\\{(\\d+)\\}\\{(\\d+)\\}")
+    private static let labelAux = try! NSRegularExpression(pattern: "\\\\newlabel\\{fig:([^{}]+)\\}\\{\\{([^{}]*)\\}\\{(\\d+)\\}")
+
+    static func pageReport(aux: String) -> PageReport {
+        var r = PageReport()
+        let ns = aux as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        for m in blockAux.matches(in: aux, range: full) {
+            if let k = Int(ns.substring(with: m.range(at: 1))), let pg = Int(ns.substring(with: m.range(at: 2))), r.paragraphs[k] == nil { r.paragraphs[k] = pg }
+        }
+        for m in labelAux.matches(in: aux, range: full) {
+            if let pg = Int(ns.substring(with: m.range(at: 3))) {
+                r.figures[ns.substring(with: m.range(at: 1))] = .init(number: ns.substring(with: m.range(at: 2)), page: pg)
+            }
+        }
+        return r
+    }
+
+    /// 2.35: the page to pin each {.previous} or {.next} figure to: a page before or after the one the first typesetting
+    /// put it on (each pinned there, so moving one doesn't push the others about). Notes, in plain words, for those that can't move.
+    static func moves(_ shifts: [FigureShift], report: PageReport) -> (moves: [String: Int], notes: [String]) {
+        var out: [String: Int] = [:], notes: [String] = []
+        for s in shifts {
+            guard let f = report.figures[s.name] else {
+                notes.append("“\(s.name)” needs a caption to be moved a page")
+                continue
+            }
+            let target = f.page + s.shift
+            if target < 1 { notes.append("Figure \(f.number) is already on page 1"); continue }
+            if s.wide && target < 2 { notes.append("Figure \(f.number) is across both columns, so it can't go on page 1 (use Banner on Page 1)"); continue }
+            out[s.name] = target
+        }
+        return (out, notes)
+    }
+
+    // MARK: pinned figures (2.35): {page=N}
+
+    /// The LaTeX for pinned figures, added to the preamble when a paper has any. A `pdfsearchpinned` figure is built where
+    /// it's written (right after \maketitle) but held back: when page N−1 has gone out, it's put at the front of LaTeX's
+    /// list of waiting figures, so it's the first thing LaTeX tries on page N (its left column; a wide one across the top or,
+    /// with stfloats, the bottom). With .right it's put in when the left column of page N is done. One wanted on page 1's
+    /// left column is an ordinary float there. Any still held at the end (a page the paper doesn't reach) go in at the end.
+    /// Writes \pdfsearchpin{name}{page}{column} to paper.aux. Needs LaTeX from 2020 or later (\AddToHook).
+    static let pinsTeX = #"""
+\makeatletter
+\providecommand\pdfsearchpin[3]{}%
+\gdef\pdfs@held{}%
+\newif\ifpdfs@wide
+\newenvironment{pdfsearchpinned}[4]{%
+  \gdef\pdfs@argpage{#1}\gdef\pdfs@argcol{#3}%
+  \protected@write\@auxout{}{\string\pdfsearchpin{#4}{#1}{#3}}%
+  \def\reserved@a{#3}\def\reserved@b{wide}%
+  \ifx\reserved@a\reserved@b \pdfs@widetrue \else \pdfs@widefalse \fi
+  \ifpdfs@wide \if@twocolumn \@dblfloat{figure}[!#2]\else \@float{figure}[!#2]\fi
+  \else \@float{figure}[!#2]\fi
+}{%
+  \ifpdfs@wide
+    \if@twocolumn \@endfloatbox \global\dp\@currbox1sp \pdfs@hold \else \end@float \fi
+  \else
+    \def\reserved@a{left}\edef\reserved@b{\pdfs@argcol}%
+    \def\reserved@c{0}%
+    \ifnum\pdfs@argpage<2 \ifx\reserved@a\reserved@b \def\reserved@c{1}\fi\fi
+    \ifnum\reserved@c=1 \end@float \else \@endfloatbox \pdfs@hold \fi
+  \fi
+}
+\def\pdfs@hold{\xdef\pdfs@held{\unexpanded\expandafter{\pdfs@held}\noexpand\pdfs@item{\pdfs@argpage}{\pdfs@argcol}{\@currbox}}}
+\def\pdfs@release#1#2{%
+  \begingroup
+    \gdef\pdfs@keep{}\gdef\pdfs@go{}%
+    \def\pdfs@item##1##2##3{%
+      \@tempswafalse
+      \def\reserved@a{#2}\def\reserved@b{all}%
+      \ifx\reserved@a\reserved@b \@tempswatrue
+      \else\ifnum##1=#1\relax \@for\reserved@c:=#2\do{\def\reserved@b{##2}\ifx\reserved@c\reserved@b \global\@tempswatrue\fi}\fi\fi
+      \if@tempswa \xdef\pdfs@go{\unexpanded\expandafter{\pdfs@go}\noexpand\@elt\noexpand##3}%
+      \else \xdef\pdfs@keep{\unexpanded\expandafter{\pdfs@keep}\noexpand\pdfs@item{##1}{##2}{\noexpand##3}}\fi}%
+    \pdfs@held
+    \global\let\pdfs@held\pdfs@keep
+    \xdef\@deferlist{\unexpanded\expandafter{\pdfs@go}\unexpanded\expandafter{\@deferlist}}%
+  \endgroup}
+\AddToHook{shipout/after}{\pdfs@release{\the\numexpr\ReadonlyShipoutCounter+1\relax}{left,wide}}
+\let\pdfs@outputdblcol\@outputdblcol
+\def\@outputdblcol{\if@firstcolumn \pdfs@release{\the\c@page}{right}\fi \pdfs@outputdblcol}
+\AddToHook{enddocument}{\pdfs@release{0}{all}}
+\makeatother
+
+"""#
+
+    /// Where the typesetter put each pinned figure, against what was asked: notes in plain words for those not where
+    /// they were asked to be. `pages`: how many pages the paper came to.
+    static func pinNotes(_ pins: [Pin], report: PageReport, pages: Int) -> [String] {
+        var notes: [String] = []
+        for p in pins {
+            let what = p.number.map { "Figure \($0)" } ?? "“\(p.name)”"
+            guard let f = report.figures[p.name] else {
+                if p.asked && p.number == nil { notes.append("\(what) has no caption, so PDF Search can't see where it went") }
+                continue
+            }
+            if f.page == p.page { continue }
+            if p.wide && p.page == 1 {
+                notes.append("\(what) is across both columns, so it can't go on page 1 (use Banner on Page 1): it's on page \(f.page)")
+            } else if pages > 0 && p.page > pages {
+                notes.append("\(what) is pinned to page \(p.page), but the paper has \(pages) pages: it's at the end, on page \(f.page)")
+            } else if p.asked {
+                notes.append("\(what) is pinned to page \(p.page) but is on page \(f.page): there wasn't room for it there")
+            } else {
+                notes.append("\(what) couldn't move to page \(p.page) (no room there): it's on page \(f.page)")
+            }
+        }
+        return notes
+    }
+
+    // MARK: figure references (2.32): @fig:name in the text prints "Figure 6", numbered by LaTeX
+
+    /// A figure's name for references: its own label if it has one ({#fig:name}), else its file's name
+    /// ("Figures/Course Datasheet.jpg" → "course-datasheet"). Always lowercase.
+    static func figureName(_ p: Picture) -> String {
+        if let l = p.layout.others.first(where: { $0.lowercased().hasPrefix("#fig:") }) {
+            let n = cleanFigureName(String(l.dropFirst(5)))
+            if !n.isEmpty { return n }
+        }
+        let n = cleanFigureName(((p.path as NSString).lastPathComponent as NSString).deletingPathExtension)
+        return n.isEmpty ? "figure" : n
+    }
+
+    /// Lowercase; letters, digits, _ . and - kept, anything else a dash; no doubled dashes; a letter, digit or _ at each end.
+    static func cleanFigureName(_ s: String) -> String {
+        var out = ""
+        for ch in s.lowercased() {
+            let keep = ch.isLetter || ch.isNumber || ch == "_" || ch == "." || ch == "-"
+            let c: Character = keep ? ch : "-"
+            if c == "-" && out.hasSuffix("-") { continue }
+            out.append(c)
+        }
+        while let f = out.first, f == "-" || f == "." { out.removeFirst() }
+        while let l = out.last, l == "-" || l == "." { out.removeLast() }
+        return out
+    }
+
+    /// The name for the next picture in the paper: a name already used gets -2, -3 … (in the order they're written).
+    static func nextFigureName(_ p: Picture, _ used: inout [String: Int]) -> String {
+        let n = figureName(p)
+        used[n, default: 0] += 1
+        return used[n]! == 1 ? n : n + "-\(used[n]!)"
+    }
+
+    /// One figure of a paper: its name for @fig:, its number as Preview prints it, its caption and file,
+    /// and where its picture is in the paper's text.
+    struct FigureEntry: Equatable {
+        let name: String
+        let number: Int
+        let caption: String
+        let path: String
+        let range: NSRange
+    }
+
+    /// The paper's figures in the order LaTeX numbers them: banners first (the template sets them under the title),
+    /// then the rest as written. Pictures inside <!-- comments --> aren't figures.
+    static func figureList(_ paper: String) -> [FigureEntry] {
+        let full = NSRange(location: 0, length: (paper as NSString).length)
+        let hidden = comment.matches(in: paper, range: full).map { $0.range }
+        let found = pictures(in: paper).filter { p in !hidden.contains { NSLocationInRange(p.range.location, $0) } }
+        var used: [String: Int] = [:]
+        let names = found.map { nextFigureName($0, &used) }
+        let order = found.indices.filter { found[$0].layout.place == .banner } + found.indices.filter { found[$0].layout.place != .banner }
+        return order.enumerated().map { k, i in
+            FigureEntry(name: names[i], number: k + 1, caption: found[i].caption, path: found[i].path, range: found[i].range)
+        }
+    }
+
+    /// "@fig:name" in the text (also @Fig:), as Pandoc's crossref writes it; group 1 is the name.
+    static let figureRef = try! NSRegularExpression(
+        pattern: "(?<![\\p{L}\\p{N}_@.])@[Ff]ig:([\\p{L}\\p{N}_](?:[\\p{L}\\p{N}_.:-]*[\\p{L}\\p{N}_])?)")
+    /// several in brackets: [@fig:a; @fig:b]
+    private static let figureGroup = try! NSRegularExpression(
+        pattern: "\\[\\s*@[Ff]ig:[\\p{L}\\p{N}_](?:[\\p{L}\\p{N}_.:-]*[\\p{L}\\p{N}_])?(?:\\s*[;,]\\s*@[Ff]ig:[\\p{L}\\p{N}_](?:[\\p{L}\\p{N}_.:-]*[\\p{L}\\p{N}_])?)*\\s*\\]")
+
+    /// "Figure~\ref{fig:a}", "Figures~\ref{fig:a} and~\ref{fig:b}", "Figures~\ref{fig:a}, \ref{fig:b} and~\ref{fig:c}".
+    static func figureRefsTeX(_ names: [String]) -> String {
+        let refs = names.map { "\\ref{fig:\($0.lowercased())}" }
+        guard refs.count > 1 else { return "Figure~" + (refs.first ?? "") }
+        return "Figures~" + refs.dropLast().joined(separator: ", ") + " and~" + refs.last!
+    }
+
+    /// A picture as a figure: a column wide (the page's width with .wide; never taller than 40% of the page),
+    /// its caption under it, placed as its settings say. `file` is the name LaTeX finds it by; nil when the picture's
+    /// file isn't there.
+    /// 2.35: `pin`: the page it's pinned to; it's then a `pdfsearchpinned` (see `pinsTeX`), held back until that page.
+    private static func figureTeX(caption: String, file: String?, path: String, layout: Layout, label: String = "", number: Int? = nil,
+                                  pin: Int? = nil, inl: (String) -> String) -> String {
+        let banner = layout.place == .banner
+        let pinned = pin != nil && !banner
+        let env = pinned ? "pdfsearchpinned" : banner ? "teaserfigure" : layout.wide ? "figure*" : "figure"
+        let across = layout.wide ? "\\textwidth" : "\\columnwidth"
+        let width = layout.width.map { $0 == 100 ? across : String(format: "%.2f", Double($0) / 100) + across } ?? across
+        var out: String
+        if let pg = pin, pinned {
+            // {page}{t or b}{left, right or wide}{name}
+            let column = layout.wide ? "wide" : layout.right ? "right" : "left"
+            out = "\\begin{pdfsearchpinned}{\(pg)}{\(layout.place == .bottom ? "b" : "t")}{\(column)}{\(label.isEmpty ? "figure" : label)}\n\\centering\n"
         } else {
-            out += "\\fbox{\\parbox{0.9\\columnwidth}{\\centering\\vspace{2em}Picture not found: \\texttt{\(escape(path))}\\vspace{2em}}}\n"
+            out = "\\begin{\(env)}" + (banner ? "" : "[\(layout.placement)]") + "\n\\centering\n"
+        }
+        if let f = file {
+            out += "\\includegraphics[width=\(width),height=0.4\\textheight,keepaspectratio]{\(f)}\n"
+        } else {
+            out += "\\fbox{\\parbox{0.9\(across)}{\\centering\\vspace{2em}Picture not found: \\texttt{\(escape(path))}\\vspace{2em}}}\n"
         }
         let cap = caption.trimmingCharacters(in: .whitespaces)
-        if !cap.isEmpty { out += "\\caption{\(inl(cap))}\n" }
+        // 2.32: \label after the caption, so @fig:name (\ref) prints this figure's number; a figure with no caption has no number
+        // 2.33: with marks, the number it has in the text (\caption adds one), so a figure moved a page keeps its number
+        if !cap.isEmpty { out += (number.map { "\\setcounter{figure}{\($0 - 1)}" } ?? "") + "\\caption{\(inl(cap))}" + (label.isEmpty ? "" : "\\label{fig:\(label)}") + "\n" }
         // for screen readers (ACM asks for it): the caption as plain words
         var plain = bracket.stringByReplacingMatches(in: cap, range: NSRange(location: 0, length: (cap as NSString).length), withTemplate: "")
         plain = plain.replacingOccurrences(of: "*", with: "").replacingOccurrences(of: "`", with: "").trimmingCharacters(in: .whitespaces)
         out += "\\Description{\(escape(plain.isEmpty ? "A figure." : plain))}\n"
-        out += "\\end{figure}"
+        out += "\\end{\(env)}"
         return out
     }
 
@@ -7499,6 +8713,13 @@ enum PaperTeX {
             s.replaceSubrange(r.lowerBound...e, with: keep("\\footnote{\(f.tex)}"))
         }
         s = replace(codeRe, in: s) { g in keep("\\texttt{\(escape(g[1]))}") }
+        // 2.32: @fig:name → Figure~\ref{fig:name}; [@fig:a; @fig:b] → Figures~\ref{…} and~\ref{…}
+        s = replace(figureGroup, in: s) { g in
+            let ns = g[0] as NSString
+            let names = figureRef.matches(in: g[0], range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
+            return keep(figureRefsTeX(names))
+        }
+        s = replace(figureRef, in: s) { g in keep(figureRefsTeX([g[1]])) }
         s = replace(bracket, in: s) { g in
             let c = g[1].isEmpty ? citation(g[2]) : "\\citep{\(g[1])}"
             if c.contains("\\cite") { cites = true }
@@ -7568,6 +8789,40 @@ extension Writing {
         return (p as NSString).deletingLastPathComponent + "/Figures"
     }
 
+    /// 2.29: a message in Writing's status line, from the editor.
+    func say(_ message: String) { status = message }
+
+    /// 2.32: the open paper's figures, numbered as Preview numbers them (for @fig: references).
+    var figureList: [PaperTeX.FigureEntry] {
+        if figureCache.text != paperText { figureCache = (paperText, PaperTeX.figureList(paperText)) }
+        return figureCache.list
+    }
+
+    /// 2.32: typing @fig: lists the paper's figures ("Figure 6  The course datasheet …"), filtered by what follows.
+    func figureChoices(_ typed: String) -> [(key: String, label: String)] {
+        let q = typed.lowercased()
+        return figureList.filter { q.isEmpty || $0.name.contains(q) || $0.caption.lowercased().contains(q) }.map { f in
+            var cap = f.caption.trimmingCharacters(in: .whitespaces)
+            if cap.count > 90 { cap = String(cap.prefix(90)) + "…" }
+            return (key: "fig:" + f.name, label: "Figure \(f.number)   " + (cap.isEmpty ? (f.path as NSString).lastPathComponent : cap))
+        }
+    }
+
+    /// 2.32: ⌘-click on @fig:name: the figure's line in the paper, selected and scrolled to.
+    func showFigure(_ name: String) {
+        guard let f = figureList.first(where: { $0.name == name }) else {
+            NSSound.beep()
+            status = "There's no figure called “\(name)” in this paper"
+            return
+        }
+        guard let tv = paperEditor, tv.window != nil, NSMaxRange(f.range) <= (tv.string as NSString).length else { NSSound.beep(); return }
+        lastPane = .paper
+        tv.window?.makeFirstResponder(tv)
+        tv.setSelectedRange(f.range)
+        tv.scrollRangeToVisible(f.range)
+        tv.showFindIndicator(for: f.range)
+    }
+
     /// The line that places a picture from the Figures folder: ![Caption](Figures/name.png).
     static func figureMarkdown(_ name: String) -> String {
         let rel = "Figures/" + name
@@ -7624,6 +8879,93 @@ extension Writing {
 }
 
 extension WritingTextView {
+    /// The picture at (or touching) a place in the text, with where its line starts.
+    func figure(at i: Int) -> (picture: PaperTeX.Picture, lineStart: Int)? {
+        let ns = string as NSString
+        guard ns.length > 0 else { return nil }
+        let at = max(0, min(i, ns.length - 1))
+        let line = ns.lineRange(for: NSRange(location: at, length: 0))
+        let pics = PaperTeX.pictures(in: ns.substring(with: line))
+        let rel = i - line.location
+        guard let p = pics.first(where: { NSLocationInRange(rel, $0.range) || NSMaxRange($0.range) == rel }) ?? (pics.count == 1 ? pics[0] : nil)
+        else { return nil }
+        return (p, line.location)
+    }
+
+    /// Changes a picture's settings ({.wide .bottom …}) as typing would, so it can be undone.
+    func relayoutFigure(at i: Int, _ change: (inout PaperTeX.Layout) -> Void) {
+        guard let f = figure(at: i) else { NSSound.beep(); return }
+        let t = PaperTeX.relayout(f.picture, change)
+        let r = NSRange(location: f.lineStart + t.range.location, length: t.range.length)
+        let sel = selectedRange()
+        guard shouldChangeText(in: r, replacementString: t.with) else { return }
+        replaceCharacters(in: r, with: t.with)
+        didChangeText()
+        let delta = (t.with as NSString).length - r.length
+        setSelectedRange(sel.location >= NSMaxRange(r) ? NSRange(location: sel.location + delta, length: sel.length) : sel)
+    }
+
+
+    // MARK: 2.29: pictures dragged in (from the Finder, a browser, a screenshot): copied into the paper's Figures
+    // folder and placed where they were dropped, as ![Caption](Figures/name.png) with "Caption" selected
+
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        var t = super.acceptableDragTypes
+        for k in [NSPasteboard.PasteboardType.fileURL, .png, .tiff] where !t.contains(k) { t.append(k) }
+        return t
+    }
+
+    /// The pictures being dragged: image files, or else a picture with no file (from a browser or a screenshot),
+    /// saved as a PNG in a temporary folder first.
+    private func draggedPictures(_ info: NSDraggingInfo, save: Bool) -> [URL] {
+        let pb = info.draggingPasteboard
+        let files = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
+            .filter { FigureShelf.kinds.contains($0.pathExtension.lowercased()) }
+        if !files.isEmpty { return files }
+        guard pb.availableType(from: [.png, .tiff]) != nil else { return [] }
+        guard save else { return [URL(fileURLWithPath: "/picture.png")] }
+        guard let data = pb.data(forType: .png) ?? pb.data(forType: .tiff),
+              let png = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) else { return [] }
+        // named after the web address it came from, if there is one
+        var name = "figure"
+        if let u = (pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL])?.first {
+            let b = u.deletingPathExtension().lastPathComponent
+            if !b.isEmpty && b != "/" { name = b }
+        }
+        let tmp = NSTemporaryDirectory() + "pdfsearch-drop-" + UUID().uuidString
+        try? FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
+        let url = URL(fileURLWithPath: tmp + "/" + name + ".png")
+        do { try png.write(to: url) } catch { return [] }
+        return [url]
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let op = super.draggingEntered(sender)
+        return draggedPictures(sender, save: false).isEmpty ? op : .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let op = super.draggingUpdated(sender)
+        return draggedPictures(sender, save: false).isEmpty ? op : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard !draggedPictures(sender, save: false).isEmpty else { return super.performDragOperation(sender) }
+        guard let folder = Writing.shared.figuresFolder else {
+            NSSound.beep()
+            Writing.shared.say("Pictures go in a paper's Figures folder: use File ▸ New Paper (⌘N), or Make a Folder for This Paper in the Figures column")
+            return false
+        }
+        let at = characterIndexForInsertion(at: convert(sender.draggingLocation, from: nil))
+        let names = FigureShelf.shared.add(draggedPictures(sender, save: true), into: folder)
+        guard !names.isEmpty else { return false }
+        setSelectedRange(NSRange(location: max(0, min(at, (string as NSString).length)), length: 0))
+        insertFigure(names.map(Writing.figureMarkdown).joined(separator: "\n"))
+        Writing.shared.say(names.count == 1 ? "Added \(names[0]) to Figures: type its caption"
+                           : "Added \(names.count) pictures to Figures: type the first caption")
+        return true
+    }
+
     /// A figure line put in after the line the cursor is on, with "Caption" selected.
     func insertFigure(_ line: String) {
         let ns = string as NSString
@@ -7641,6 +8983,103 @@ extension WritingTextView {
         window?.makeFirstResponder(self)
         setSelectedRange(caption)
         scrollRangeToVisible(caption)
+    }
+}
+
+/// The right-click choices for a picture: One Column / Both Columns, where on the page, and how wide.
+enum FigureMenu {
+    final class Item: NSMenuItem {
+        var run: (() -> Void)?
+        @objc func go(_ sender: Any?) { run?() }
+    }
+
+    static func item(_ title: String, on: Bool, _ run: @escaping () -> Void) -> NSMenuItem {
+        let it = Item(title: title, action: #selector(Item.go(_:)), keyEquivalent: "")
+        it.target = it
+        it.run = run
+        it.state = on ? .on : .off
+        return it
+    }
+
+    /// The choices, each changing the picture's settings through `apply`.
+    static func items(for l: PaperTeX.Layout, apply: @escaping ((inout PaperTeX.Layout) -> Void) -> Void) -> [NSMenuItem] {
+        var out: [NSMenuItem] = [
+            item("One Column", on: !l.wide) { apply(oneColumn) },
+            item("Both Columns", on: l.wide && l.place != .banner) { apply(bothColumns) },
+            .separator(),
+        ]
+        for (place, title) in places {
+            if place == .banner { out.append(.separator()) }
+            out.append(item(title, on: l.place == place) { apply { put(&$0, place) } })
+        }
+        // 2.33: a page earlier or later than LaTeX puts it; the line stays where it is
+        out += [.separator(),
+                item("Previous Page", on: l.shift < 0) { apply(previousPage) },
+                item("Next Page", on: l.shift > 0) { apply(nextPage) }]
+        // 2.35: pinned to a page
+        let pinItem = NSMenuItem(title: l.page.map { "Pinned to Page \($0)" } ?? "Pin to Page", action: nil, keyEquivalent: "")
+        let pinMenu = NSMenu(title: "Pin to Page")
+        pinMenu.addItem(item("Not Pinned", on: l.page == nil) { apply { pin(&$0, nil) } })
+        pinMenu.addItem(.separator())
+        for n in pageChoices(l) { pinMenu.addItem(item("Page \(n)", on: l.page == n) { apply { pin(&$0, n) } }) }
+        pinMenu.addItem(.separator())
+        let rightItem = item("Right-Hand Column", on: l.right && !l.wide) { apply(rightColumn) }
+        if l.wide { rightItem.isEnabled = false; rightItem.action = nil }
+        pinMenu.addItem(rightItem)
+        pinItem.submenu = pinMenu
+        out.append(pinItem)
+        let size = NSMenuItem(title: "Width", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "Width")
+        for n in [100, 80, 60, 40] {
+            sub.addItem(item(n == 100 ? "Full Width" : "\(n)%", on: (l.width ?? 100) == n) { apply { $0.width = n == 100 ? nil : n } })
+        }
+        size.submenu = sub
+        out += [.separator(), size]
+        return out
+    }
+
+    static let places: [(PaperTeX.Layout.Place, String)] = [
+        (.auto, "Let LaTeX Place It"), (.top, "Top of the Page"), (.bottom, "Bottom of the Page"),
+        (.here, "Here in the Text"), (.page, "On a Page of Its Own"),
+        (.banner, "Banner on Page 1, Under the Title"),
+    ]
+
+    /// One Column takes a banner back into the text (a banner is always across the page).
+    static func oneColumn(_ l: inout PaperTeX.Layout) { l.wide = false; if l.place == .banner { l.place = .auto } }
+    /// Both Columns on a banner makes it an ordinary two-column figure at the top of a page.
+    static func bothColumns(_ l: inout PaperTeX.Layout) { l.wide = true; if l.place == .banner { l.place = .top } }
+    /// A place; a banner is across the page.
+    static func put(_ l: inout PaperTeX.Layout, _ place: PaperTeX.Layout.Place) { l.place = place; if place == .banner { l.wide = true } }
+    /// 2.33: on, or off again (2.35: and no longer pinned to a page)
+    static func previousPage(_ l: inout PaperTeX.Layout) { l.shift = l.shift < 0 ? 0 : -1; l.page = nil }
+    static func nextPage(_ l: inout PaperTeX.Layout) { l.shift = l.shift > 0 ? 0 : 1; l.page = nil }
+    /// 2.35: pinned to page n (nil: not pinned). A pinned figure goes at the top or bottom of its page, so Here, a Page
+    /// of Its Own and Banner give way to LaTeX's choice (the top); .previous/.next are dropped.
+    static func pin(_ l: inout PaperTeX.Layout, _ n: Int?) {
+        l.page = n
+        if n == nil { l.right = false; return }
+        l.shift = 0
+        if [.here, .page, .banner].contains(l.place) { if l.place == .banner { l.wide = true }; l.place = .auto }
+    }
+    /// 2.35: the right-hand column of its page, or back to the left (one-column figures; pins it to page 1 if it wasn't pinned)
+    static func rightColumn(_ l: inout PaperTeX.Layout) {
+        l.right.toggle()
+        if l.right && l.page == nil { pin(&l, 1) }
+    }
+    /// 2.35: the pages offered: as many as Preview last showed (12 before Preview has typeset), and the pinned one
+    static func pageChoices(_ l: PaperTeX.Layout) -> [Int] {
+        let shown = PaperPreview.shared.pages
+        return Array(1...max(shown > 0 ? shown : 12, l.page ?? 1))
+    }
+}
+
+extension Writing {
+    /// The Figures column's right-click: changes the settings of the first place the picture `name` is in the paper.
+    func relayoutFigure(named name: String, _ change: (inout PaperTeX.Layout) -> Void) {
+        guard let tv = paperEditor, tv.window != nil, shownPaths[.paper] == current,
+              let p = PaperTeX.pictures(in: tv.string).first(where: { ($0.path as NSString).lastPathComponent.lowercased() == name.lowercased() })
+        else { NSSound.beep(); return }
+        tv.relayoutFigure(at: p.range.location, change)
     }
 }
 
@@ -7714,26 +9153,37 @@ final class FigureShelf: ObservableObject {
         return NSImage(contentsOfFile: path)
     }
 
-    /// Pictures dropped on the column: copied into the Figures folder, named without spaces (a number added if taken).
-    func add(_ urls: [URL]) {
-        guard let d = dir else { NSSound.beep(); return }
+    /// Pictures dropped on the column (or, 2.29, into the paper): copied into the Figures folder, named without spaces
+    /// (a number added if taken). `into` is the Figures folder to use (the column's when nil). Returns the pictures'
+    /// names in that folder, in order, a picture already in it included (it isn't copied again).
+    @discardableResult
+    func add(_ urls: [URL], into folder: String? = nil) -> [String] {
+        guard let d = folder ?? dir else { NSSound.beep(); return [] }
         let fm = FileManager.default
         try? fm.createDirectory(atPath: d, withIntermediateDirectories: true)
         var skipped = 0
+        var names: [String] = []
         for u in urls where u.isFileURL {
             let ext = u.pathExtension.lowercased()
             guard FigureShelf.kinds.contains(ext) else { skipped += 1; continue }
-            guard (u.deletingLastPathComponent().path as NSString).standardizingPath != (d as NSString).standardizingPath else { continue }
+            if (u.deletingLastPathComponent().path as NSString).standardizingPath == (d as NSString).standardizingPath {
+                names.append(u.lastPathComponent)
+                continue
+            }
             var base = String(u.deletingPathExtension().lastPathComponent.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "-" })
             while base.hasPrefix("-") { base.removeFirst() }
             if base.isEmpty { base = "figure" }
             var to = d + "/" + base + "." + ext, n = 2
             while fm.fileExists(atPath: to) { to = d + "/\(base)-\(n)." + ext; n += 1 }
-            do { try fm.copyItem(atPath: u.path, toPath: to) } catch { skipped += 1 }
+            do {
+                try fm.copyItem(atPath: u.path, toPath: to)
+                names.append((to as NSString).lastPathComponent)
+            } catch { skipped += 1 }
         }
         if skipped > 0 { NSSound.beep() }
-        load(d)
+        if dir == nil || (dir.map { ($0 as NSString).standardizingPath } == (d as NSString).standardizingPath) { load(d) }
         PaperPreview.shared.update()
+        return names
     }
 
     func trash(_ it: Item) {
@@ -7744,14 +9194,24 @@ final class FigureShelf: ObservableObject {
         PaperPreview.shared.update()
     }
 
-    /// Which figure number each picture is in the paper (by file name, in the order they appear).
+    /// How each placed picture is set out (by file name; the first place it's in the paper).
+    static func layouts(in paper: String) -> [String: PaperTeX.Layout] {
+        var out: [String: PaperTeX.Layout] = [:]
+        for p in PaperTeX.pictures(in: paper) {
+            let k = (p.path as NSString).lastPathComponent.lowercased()
+            if out[k] == nil { out[k] = p.layout }
+        }
+        return out
+    }
+
+    /// Which figure number each picture is in the paper (by file name, in the order they appear;
+    /// banners first, since the template sets them under the title, before any other figure).
     static func numbers(in paper: String) -> [String: Int] {
         var out: [String: Int] = [:]
-        for line in paper.components(separatedBy: "\n") where line.contains("![") {
-            for p in PaperTeX.pictures(in: line) {
-                let k = (p.path as NSString).lastPathComponent.lowercased()
-                if out[k] == nil { out[k] = out.count + 1 }
-            }
+        let found = paper.components(separatedBy: "\n").filter { $0.contains("![") }.flatMap { PaperTeX.pictures(in: $0) }
+        for p in found.filter({ $0.layout.place == .banner }) + found.filter({ $0.layout.place != .banner }) {
+            let k = (p.path as NSString).lastPathComponent.lowercased()
+            if out[k] == nil { out[k] = out.count + 1 }
         }
         return out
     }
@@ -7796,6 +9256,7 @@ struct FiguresColumn: View {
         VStack(spacing: 0) {
             if let folder = w.figuresFolder {
                 let numbers = FigureShelf.numbers(in: w.paperText)
+                let layouts = FigureShelf.layouts(in: w.paperText)
                 let sorted = shelf.items.sorted { a, b in
                     let x = numbers[a.name.lowercased()], y = numbers[b.name.lowercased()]
                     switch (x, y) {
@@ -7807,7 +9268,7 @@ struct FiguresColumn: View {
                 }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(sorted) { it in FigureCell(item: it, number: numbers[it.name.lowercased()]) }
+                        ForEach(sorted) { it in FigureCell(item: it, number: numbers[it.name.lowercased()], layout: layouts[it.name.lowercased()]) }
                     }
                     .padding(12)
                 }
@@ -7876,6 +9337,7 @@ struct FiguresColumn: View {
 struct FigureCell: View {
     let item: FigureShelf.Item
     let number: Int?
+    var layout: PaperTeX.Layout? = nil
     @ObservedObject private var shelf = FigureShelf.shared
 
     var body: some View {
@@ -7894,7 +9356,7 @@ struct FigureCell: View {
             HStack(spacing: 6) {
                 Text(item.name).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
-                Text(number.map { "Figure \($0)" } ?? "Not placed").foregroundStyle(.secondary)
+                Text(number.map { "Figure \($0)" + (layout?.place == .banner ? " · banner" : layout?.wide == true ? " · both columns" : "") } ?? "Not placed").foregroundStyle(.secondary)
             }
             .font(.caption)
         }
@@ -7902,13 +9364,46 @@ struct FigureCell: View {
         .onTapGesture(count: 2) { Writing.shared.insertFigure(item.name) }
         .onDrag { NSItemProvider(object: Writing.figureMarkdown(item.name) as NSString) }
         .contextMenu {
+            if let l = layout {
+                Toggle("One Column", isOn: Binding(get: { !l.wide }, set: { _ in relayout(FigureMenu.oneColumn) }))
+                Toggle("Both Columns", isOn: Binding(get: { l.wide && l.place != .banner }, set: { _ in relayout(FigureMenu.bothColumns) }))
+                Divider()
+                ForEach(FigureMenu.places, id: \.0) { pair in
+                    Toggle(pair.1, isOn: Binding(get: { l.place == pair.0 }, set: { _ in relayout { FigureMenu.put(&$0, pair.0) } }))
+                }
+                Divider()
+                Toggle("Previous Page", isOn: Binding(get: { l.shift < 0 }, set: { _ in relayout(FigureMenu.previousPage) }))
+                Toggle("Next Page", isOn: Binding(get: { l.shift > 0 }, set: { _ in relayout(FigureMenu.nextPage) }))
+                // 2.35: pinned to a page
+                Menu(l.page.map { "Pinned to Page \($0)" } ?? "Pin to Page") {
+                    Toggle("Not Pinned", isOn: Binding(get: { l.page == nil }, set: { _ in relayout { FigureMenu.pin(&$0, nil) } }))
+                    Divider()
+                    ForEach(FigureMenu.pageChoices(l), id: \.self) { n in
+                        Toggle("Page \(n)", isOn: Binding(get: { l.page == n }, set: { _ in relayout { FigureMenu.pin(&$0, n) } }))
+                    }
+                    Divider()
+                    Toggle("Right-Hand Column", isOn: Binding(get: { l.right && !l.wide }, set: { _ in relayout(FigureMenu.rightColumn) }))
+                        .disabled(l.wide)
+                }
+                Menu("Width") {
+                    ForEach([100, 80, 60, 40], id: \.self) { n in
+                        Toggle(n == 100 ? "Full Width" : "\(n)%", isOn: Binding(get: { (l.width ?? 100) == n },
+                                                                              set: { _ in relayout { $0.width = n == 100 ? nil : n } }))
+                    }
+                }
+                Divider()
+            }
             Button("Place in Paper") { Writing.shared.insertFigure(item.name) }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)]) }
             Divider()
             Button("Move to Trash") { shelf.trash(item) }
         }
         .help(number == nil ? "Drag into your paper, or double-click, to place it with a caption"
-              : "Figure \(number!) in the paper. Drag or double-click to place it again.")
+              : "Figure \(number!) in the paper. \(layout.map { $0.summary + ". " } ?? "")Right-click to change it; drag or double-click to place it again.")
+    }
+
+    private func relayout(_ change: @escaping (inout PaperTeX.Layout) -> Void) {
+        Writing.shared.relayoutFigure(named: item.name, change)
     }
 }
 
@@ -7952,6 +9447,13 @@ enum WritingMarkup {
         var links: [Link] = []
         var emphasis: [Emphasis] = []
         var quotes: [Quote] = []
+        var figures: [PaperTeX.Picture] = []   // ![Caption](Figures/x.png){.wide …}
+        var figureRefs: [FigureRef] = []       // 2.32: @fig:name
+    }
+    /// 2.32: @fig:name, a reference to a figure (not a citation)
+    struct FigureRef: Equatable {
+        let range: NSRange
+        let name: String        // lowercase
     }
 
     // **bold** / __bold__ and *italic* / _italic_ (Pandoc): no space just inside the markers; _ not inside a word
@@ -8040,7 +9542,11 @@ enum WritingMarkup {
         func inWiki(_ r: NSRange) -> Bool { wikiRanges.contains { NSIntersectionRange($0, r).length > 0 } }
         let brackets = citeBracket.matches(in: text, range: full).map { $0.range }.filter { !inWiki($0) }
         m.brackets = brackets
+        // 2.32: @fig:name refers to a figure; it isn't a citation
+        let figRefs = PaperTeX.figureRef.matches(in: text, range: full).filter { !inWiki($0.range) }
+        m.figureRefs = figRefs.map { FigureRef(range: $0.range, name: ns.substring(with: $0.range(at: 1)).lowercased()) }
         for k in citeKey.matches(in: text, range: full) where !inWiki(k.range) {
+            if figRefs.contains(where: { $0.range.location == k.range.location }) { continue }
             let key = ns.substring(with: k.range(at: 1))
             var range = k.range
             var page = ""
@@ -8063,7 +9569,15 @@ enum WritingMarkup {
         m.links.sort { $0.range.location < $1.range.location }
         m.emphasis = emphasis(text)
         m.quotes = quotes(text)
+        m.figures = PaperTeX.pictures(in: text)
         return m
+    }
+
+    /// Cite This Page: [@key, p. 66], or [@key] for a page with no number (a saved web page). A page "?" (an
+    /// unnumbered plate) is cited without one too.
+    static func pageCitation(key: String, label: String) -> String {
+        let l = label.trimmingCharacters(in: .whitespaces)
+        return l.isEmpty || l == "?" ? "[@\(key)]" : "[@\(key), p. \(l)]"
     }
 
     /// Words, as a word processor counts them (anything with a letter or digit in it).
@@ -8280,6 +9794,47 @@ struct CitedPaper: Identifiable, Equatable {
 /// The two halves of a paper in Writing: the paper itself (top) and its parking lot of loose notes (bottom).
 enum WritingPane: String { case paper, lot }
 
+/// 2.31: Duplicate Paper. A copy of a paper, figures and all, as a new paper beside it under another name:
+/// to keep the long version before cutting, or to start a new paper from an old one. Plain Foundation, so --selftest can run it.
+enum PaperCopy {
+    /// The name is taken: nothing was copied.
+    struct Taken: Error { let name: String }
+
+    /// The name offered for a copy: the title and today's date, e.g. "My Paper (17 Dec 2026)".
+    static func suggestedName(_ title: String, on day: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.dateFormat = "d MMM yyyy"
+        return title + " (" + f.string(from: day) + ")"
+    }
+
+    /// Copies the note at `path` as a new note called `name` (already a file name) and returns the copy's path.
+    /// A paper in its own folder (`inFolder`) is copied with everything in its folder to <parent>/<name>/, and its
+    /// Markdown file there becomes <name>.md; a loose note is copied to <its folder>/<name>.md. The original isn't touched.
+    static func copy(_ path: String, as name: String, inFolder: Bool) throws -> String {
+        let fm = FileManager.default
+        let dir = (path as NSString).deletingLastPathComponent
+        guard inFolder else {
+            let new = dir + "/" + name + ".md"
+            if fm.fileExists(atPath: new) { throw Taken(name: name) }
+            try fm.copyItem(atPath: path, toPath: new)
+            return new
+        }
+        let newDir = (dir as NSString).deletingLastPathComponent + "/" + name
+        if fm.fileExists(atPath: newDir) { throw Taken(name: name) }
+        try fm.copyItem(atPath: dir, toPath: newDir)
+        let copied = newDir + "/" + (path as NSString).lastPathComponent
+        let new = newDir + "/" + name + ".md"
+        do {
+            try fm.moveItem(atPath: copied, toPath: new)
+        } catch {
+            try? fm.removeItem(atPath: newDir)      // only the half-made copy
+            throw error
+        }
+        return new
+    }
+}
+
 /// A Markdown file in the Writing folder.
 struct WNote: Identifiable, Equatable {
     let path: String
@@ -8335,9 +9890,15 @@ final class Writing: ObservableObject {
     var scrolls: [String: [WritingPane: CGFloat]] = [:]
     private var selections: [String: [WritingPane: NSRange]] = [:]
     private var cache: [String: (date: Date, folded: String, text: String)] = [:]
+    /// 2.32: the open paper's figures, for the text they were worked out from
+    fileprivate var figureCache: (text: String, list: [PaperTeX.FigureEntry]) = ("", [])
 
     /// Is the parking lot showing (Toolbar ▸ Parking Lot)?
     static var parkingLotShown: Bool { UserDefaults.standard.object(forKey: "showParkingLot") as? Bool ?? true }
+    /// 2.28: the cursor is in Reading's parking lot (so ⌘Z undoes typing, not the last highlight)
+    static var typingInReading: Bool {
+        Library.shared.page == .reading && NSApp.keyWindow?.firstResponder is WritingTextView
+    }
 
     /// The note's text as read from its file: split into paper and parking lot, words counted.
     private func load(_ t: String) {
@@ -8657,6 +10218,31 @@ final class Writing: ObservableObject {
         moved(from: path, to: new)
     }
 
+    /// 2.31: right-click ▸ Duplicate… (or File ▸ Duplicate Paper…, ⇧⌘S): a copy of the paper, figures and all, under a new name,
+    /// beside it in the list. The original stays open, so cuts go into it and the copy keeps the version as it was.
+    func duplicate(_ path: String) {
+        let old = Writing.title(of: path)
+        let inFolder = Writing.isPaperFolder(path)
+        guard let t = ask("Duplicate “\(old)”",
+                          info: inFolder
+                            ? "PDF Search copies it, with its Figures folder, as a new paper with this name. The original stays as it is, and stays open."
+                            : "PDF Search copies it as a new note with this name. The original stays as it is, and stays open.",
+                          value: PaperCopy.suggestedName(old), button: "Duplicate") else { return }
+        if path == current { flush() }
+        let name = WritingMarkup.fileName(t)
+        do {
+            let copy = try PaperCopy.copy(path, as: name, inFolder: inFolder)
+            reload()
+            if found != nil { runSearch() }
+            status = "Duplicated as “\(Writing.title(of: copy))”"
+        } catch is PaperCopy.Taken {
+            tell("There's already a note called “\(name)”", "Choose another name.")
+        } catch {
+            tell("Couldn't duplicate “\(old)”", error.localizedDescription)
+            reload()
+        }
+    }
+
     /// A note's file moved (renamed, or put in a folder of its own): its place, divider, scroll and the open note follow it.
     func moved(from path: String, to new: String) {
         if let s = selections.removeValue(forKey: path) { selections[new] = s }
@@ -8784,10 +10370,11 @@ final class Writing: ObservableObject {
 
     /// Puts text (a quote with its citation) into the open note at the cursor of the half last written in
     /// (the paper, or its parking lot if that's showing). Which half it went into; nil if no note is open.
+    /// `into` chooses the half (Cite This Page: always the parking lot); while Reading shows the parking lot, it's that.
     @discardableResult
-    func insert(_ s: String) -> WritingPane? {
+    func insert(_ s: String, into: WritingPane? = nil) -> WritingPane? {
         guard let p = current else { return nil }
-        let pane: WritingPane = lastPane == .lot && Writing.parkingLotShown ? .lot : .paper
+        let pane: WritingPane = into ?? (Library.shared.readingLotShown || (lastPane == .lot && Writing.parkingLotShown) ? .lot : .paper)
         if let tv = pane == .lot ? lotEditor : paperEditor, tv.window != nil, shownPaths[pane] == p {
             tv.insertAtCursor(s)
             return pane
@@ -8823,13 +10410,147 @@ final class Writing: ObservableObject {
         status = n == 0 ? "No straight quotation marks to change" : n == 1 ? "Made 1 quotation mark curly" : "Made \(n) quotation marks curly"
     }
 
-    /// ⌘F in Writing: the editor's own find bar.
-    func showFind() {
-        guard let tv = editor else { return }
-        tv.window?.makeFirstResponder(tv)
+    /// ⌘F in Writing: the find bar of the half the cursor is in (or of the half last written in, or the paper's).
+    /// 2.34: ⌘F sometimes did nothing until Reading and back. Now it's caught before the menus (`watchFindKey`), the
+    /// editor is found from the window itself, not only from the kept references, a find bar that says it's showing
+    /// but isn't on screen is started again, and if the bar isn't up with the cursor in it a moment later, it's tried
+    /// once more. Each ⌘F while writing is noted in find.log (`FindLog`), so a miss can be looked at afterwards.
+    @discardableResult
+    func showFind(in window: NSWindow? = nil) -> Bool {
+        let win = window ?? NSApp.keyWindow ?? NSApp.mainWindow
+        let before = Writing.findState(win)
+        guard let tv = findTarget(in: win) else {
+            FindLog.add("⌘F: no editor in the window. " + before)
+            return false
+        }
+        Writing.openFindBar(tv)
+        checkFind(tv, before: before, tries: 0)
+        return true
+    }
+
+    /// The editor ⌘F is for, in that window: the one holding the cursor (or whose find bar holds it); else the half
+    /// last written in; else any editor in the window, the paper first.
+    func findTarget(in win: NSWindow?) -> WritingTextView? {
+        guard let win = win else { return nil }
+        if let tv = Writing.editor(holding: win.firstResponder), tv.window === win, !tv.isHiddenOrHasHiddenAncestor { return tv }
+        if let tv = editor, tv.window === win, !tv.isHiddenOrHasHiddenAncestor { return tv }
+        var found: [WritingTextView] = []
+        Writing.collectEditors(win.contentView, into: &found)
+        return found.first { $0.pane == .paper } ?? found.first
+    }
+
+    /// The Writing editor a responder is in: the editor itself, or the search field of its find bar.
+    static func editor(holding r: NSResponder?) -> WritingTextView? {
+        var v = r as? NSView
+        while let x = v {
+            if let tv = x as? WritingTextView { return tv }
+            if let s = x as? NSScrollView, let tv = s.documentView as? WritingTextView { return tv }
+            v = x.superview
+        }
+        // a field editor not (yet) in the view tree: go by the field it's editing
+        if let t = r as? NSTextView, t.isFieldEditor, let d = t.delegate as? NSView, d !== r { return editor(holding: d) }
+        return nil
+    }
+
+    private static func collectEditors(_ v: NSView?, into out: inout [WritingTextView]) {
+        guard let v = v, !v.isHidden else { return }
+        if let tv = v as? WritingTextView { out.append(tv); return }
+        for s in v.subviews { collectEditors(s, into: &out) }
+    }
+
+    /// Shows the editor's find bar, with the cursor in it.
+    private static func openFindBar(_ tv: WritingTextView) {
+        guard let win = tv.window else { return }
+        // a find bar that says it's showing but isn't on screen: hide it, so it's shown afresh
+        if let s = tv.enclosingScrollView, s.isFindBarVisible, !findBarShowing(tv) { s.isFindBarVisible = false }
+        win.makeFirstResponder(tv)
         let item = NSMenuItem()
         item.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
         tv.performFindPanelAction(item)
+    }
+
+    /// The find bar is on screen.
+    static func findBarShowing(_ tv: NSTextView) -> Bool {
+        guard let s = tv.enclosingScrollView, s.isFindBarVisible, let bar = s.findBarView else { return false }
+        return bar.window != nil && !bar.isHiddenOrHasHiddenAncestor
+    }
+
+    /// The cursor is in the find bar (its search field).
+    static func typingInFindBar(_ tv: NSTextView) -> Bool {
+        guard let bar = tv.enclosingScrollView?.findBarView, let r = tv.window?.firstResponder else { return false }
+        if let v = r as? NSView, v.isDescendant(of: bar) { return true }
+        if let t = r as? NSTextView, t.isFieldEditor, let d = t.delegate as? NSView { return d.isDescendant(of: bar) }
+        return false
+    }
+
+    /// A moment after ⌘F: is the bar up with the cursor in it? If not, once more from scratch. Noted in find.log.
+    private func checkFind(_ tv: WritingTextView, before: String, tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak tv] in
+            guard let self = self, let tv = tv, let win = tv.window else { return }
+            let showing = Writing.findBarShowing(tv), inBar = Writing.typingInFindBar(tv)
+            if showing && inBar {
+                FindLog.add("⌘F ok in the \(tv.pane.rawValue)" + (tries > 0 ? " (second try)" : "") + ". Before: " + before)
+                return
+            }
+            let after = "showing=\(showing) cursorInBar=\(inBar). " + Writing.findState(win)
+            guard tries == 0 else {
+                FindLog.add("⌘F MISSED twice in the \(tv.pane.rawValue). Before: \(before) After: \(after)")
+                return
+            }
+            FindLog.add("⌘F missed in the \(tv.pane.rawValue), trying again. Before: \(before) After: \(after)")
+            if !showing, let s = tv.enclosingScrollView { s.isFindBarVisible = false }
+            Writing.openFindBar(tv)
+            self.checkFind(tv, before: before, tries: 1)
+        }
+    }
+
+    /// Where the cursor and each half's find bar are, in a line for find.log.
+    static func findState(_ win: NSWindow?) -> String {
+        guard let win = win else { return "no window." }
+        let r = win.firstResponder
+        let name = r.map { String(describing: type(of: $0)) } ?? "nil"
+        let held = editor(holding: r).map { " (in the \($0.pane.rawValue))" } ?? ""
+        let w = Writing.shared
+        func bar(_ tv: WritingTextView?) -> String {
+            guard let tv = tv else { return "none" }
+            guard tv.window === win else { return "not in the window" }
+            guard let s = tv.enclosingScrollView else { return "no scroll view" }
+            let made = s.findBarView == nil ? "no bar yet" : s.findBarView?.window == nil ? "bar off screen" : "bar in window"
+            return "find bar \(s.isFindBarVisible ? "visible" : "hidden"), \(made)"
+        }
+        return "page=\(Library.shared.page.rawValue) key=\(win.isKeyWindow) cursor=\(name)\(held) lastPane=\(w.lastPane.rawValue) paper: \(bar(w.paperEditor)); lot: \(bar(w.lotEditor))."
+    }
+
+    /// 2.34: ⌘F while writing goes straight to the editor's find bar, before the menus or any other view can take it.
+    private var findKeyMonitor: Any?
+    func watchFindKey() {
+        guard findKeyMonitor == nil else { return }
+        findKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
+            guard mods == .command, event.charactersIgnoringModifiers?.lowercased() == "f",
+                  Library.shared.page == .writing, let win = event.window,
+                  Writing.shared.findTarget(in: win) != nil else { return event }
+            Writing.shared.showFind(in: win)
+            return nil
+        }
+    }
+}
+
+/// 2.34: one line for each ⌘F while writing, in the source folder (`/Applications/PDF Search Source/find.log`, kept
+/// under about 100 KB), so a ⌘F that does nothing can be looked at afterwards. Nothing is written if there's no such folder.
+enum FindLog {
+    static let path = "/Applications/PDF Search Source/find.log"
+    static func add(_ line: String) {
+        guard FileManager.default.fileExists(atPath: (path as NSString).deletingLastPathComponent) else { return }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        if text.utf8.count > 100_000 {
+            let from = text.index(text.endIndex, offsetBy: -50_000, limitedBy: text.startIndex) ?? text.startIndex
+            if let cut = text.range(of: "\n", range: from..<text.endIndex) { text = String(text[cut.upperBound...]) }
+        }
+        text += f.string(from: Date()) + "  " + line + "\n"
+        try? text.write(toFile: path, atomically: true, encoding: .utf8)
     }
 }
 
@@ -8878,6 +10599,14 @@ enum WritingStyle {
     static let link = NSAttributedString.Key("PDFSearchWritingLink")
     /// on block quote lines: `WritingTextView` draws a bar beside them
     static let quote = NSAttributedString.Key("PDFSearchWritingQuote")
+    /// on a picture, ![Caption](Figures/x.png){…}: 1, or 2 if its file is missing. `WritingTextView` draws a band
+    /// behind it and its figure number in the margin.
+    static let figure = NSAttributedString.Key("PDFSearchWritingFigure")
+    /// 2.32: on a figure reference, @fig:name: the name. `WritingTextView` draws its number ("Fig. 6") just after it,
+    /// in the space kept by kerning on its last letter.
+    static let figureRef = NSAttributedString.Key("PDFSearchWritingFigureRef")
+    static let figureRefFont = NSFont.systemFont(ofSize: 10, weight: .medium)
+    static let figureRefGap: CGFloat = ceil(("Fig. 88" as NSString).size(withAttributes: [.font: figureRefFont]).width) + 8
     /// how far a block quote is set in
     static let quoteIndent: CGFloat = 30
 
@@ -8916,6 +10645,23 @@ enum WritingStyle {
             s.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor,
                            range: at(NSRange(location: h.range.location, length: h.marker)))
         }
+        // pictures: the Markdown around the caption grey, so the caption reads as a caption (more below, after links)
+        let paperDir = Writing.shared.current.map { ($0 as NSString).deletingLastPathComponent }
+        var missing: [Bool] = []
+        for f in m.figures {
+            let whole = at(f.range)
+            let gone = PaperPreview.pictureFile(f.path, paperDir: paperDir) == nil
+            missing.append(gone)
+            s.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: whole)
+            if f.captionRange.location != NSNotFound {
+                s.addAttribute(.foregroundColor, value: NSColor.textColor, range: at(f.captionRange))
+            }
+            s.addAttribute(figure, value: gone ? 2 : 1, range: whole)
+            let name = (f.path as NSString).lastPathComponent
+            let tip = gone ? "There's no picture called “\(name)” in this paper's Figures folder."
+                : f.layout.summary + ". Right-click to change how wide it is and where it goes."
+            s.addAttribute(.toolTip, value: tip, range: whole)
+        }
         for e in m.emphasis {
             let r = at(e.range)
             let trait: NSFontTraitMask = e.marker == 2 ? .boldFontMask : .italicFontMask
@@ -8934,30 +10680,83 @@ enum WritingStyle {
             if case .paper(let k, _) = l.target, !keys.contains(k) { color = .systemOrange }
             s.addAttribute(.foregroundColor, value: color, range: at(l.range))
         }
+        // 2.32: figure references: blue when the paper has that figure, orange when not; its number is drawn after it
+        if !m.figureRefs.isEmpty {
+            let figs = Writing.shared.figureList
+            for fr in m.figureRefs {
+                let rr = at(fr.range)
+                let f = figs.first { $0.name == fr.name }
+                s.addAttribute(.foregroundColor, value: f == nil ? NSColor.systemOrange : NSColor.systemBlue, range: rr)
+                s.addAttribute(figureRef, value: fr.name, range: rr)
+                s.addAttribute(.kern, value: figureRefGap, range: NSRange(location: NSMaxRange(rr) - 1, length: 1))
+                let tip = f.map { "Figure \($0.number)" + ($0.caption.isEmpty ? "" : ": " + $0.caption) + "\n⌘-click to go to it." }
+                    ?? "There's no figure called “\(fr.name)” in this paper. Type @fig: to choose one."
+                s.addAttribute(.toolTip, value: tip, range: rr)
+            }
+        }
+        // a picture's file name and settings: never italic or a #tag; a missing picture's name orange;
+        // the settings a little darker than the rest, with words PDF Search doesn't know in orange
+        for (f, gone) in zip(m.figures, missing) {
+            if f.pathRange.location != NSNotFound {
+                let pr = at(f.pathRange)
+                s.addAttribute(.font, value: body, range: pr)
+                s.addAttribute(.foregroundColor, value: gone ? NSColor.systemOrange : NSColor.tertiaryLabelColor, range: pr)
+            }
+            guard f.settingsRange.location != NSNotFound else { continue }
+            let sr = at(f.settingsRange)
+            s.addAttribute(.font, value: body, range: sr)
+            s.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: sr)
+            let st = (text as NSString).substring(with: f.settingsRange) as NSString
+            var from = 0
+            for u in f.layout.unknown {
+                let r = st.range(of: u, options: [], range: NSRange(location: from, length: st.length - from))
+                guard r.location != NSNotFound else { continue }
+                s.addAttribute(.foregroundColor, value: NSColor.systemOrange, range: NSRange(location: sr.location + r.location, length: r.length))
+                from = NSMaxRange(r)
+            }
+        }
     }
 }
 
 /// The Writing side's text view: a readable column, ⌘-click a citation to open the paper, @ lists papers.
 final class WritingTextView: NoteNSTextView {
     var onLink: ((WritingMarkup.Target) -> Void)?
+    /// 2.34: the paper or its parking lot (for ⌘F)
+    var pane: WritingPane = .paper
     static let column: CGFloat = 680
     /// space above and below the text (less in the parking lot)
     var topInset: CGFloat = 28
+    /// the least space at each side (less in Reading's parking lot)
+    var minSide: CGFloat = 28
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        let side = max(28, floor((newSize.width - WritingTextView.column) / 2))
+        let side = max(minSide, floor((newSize.width - WritingTextView.column) / 2))
         if abs(textContainerInset.width - side) > 0.5 || textContainerInset.height != topInset {
             textContainerInset = NSSize(width: side, height: topInset)
         }
     }
 
     override func mouseDown(with event: NSEvent) {
+        // 2.32: ⌘-click on @fig:name goes to the figure
+        if event.modifierFlags.contains(.command), let name = figureRefName(at: event) {
+            Writing.shared.showFigure(name)
+            return
+        }
         if event.modifierFlags.contains(.command), let t = link(at: event) {
             onLink?(t)
             return
         }
         super.mouseDown(with: event)
+    }
+
+    private func figureRefName(at event: NSEvent) -> String? {
+        guard let storage = textStorage, storage.length > 0 else { return nil }
+        let i = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+        for j in [i, i - 1] where j >= 0 && j < storage.length {
+            if let v = storage.attribute(WritingStyle.figureRef, at: j, effectiveRange: nil) as? String { return v }
+        }
+        return nil
     }
 
     private func link(at event: NSEvent) -> WritingMarkup.Target? {
@@ -8968,6 +10767,17 @@ final class WritingTextView: NoteNSTextView {
                let t = WritingMarkup.Target(encoded: v) { return t }
         }
         return nil
+    }
+
+    /// Right-click on a picture: how wide it is and where it goes, at the top of the usual menu.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        let i = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+        guard let f = figure(at: i) else { return menu }
+        let at = f.lineStart + f.picture.range.location
+        let items = FigureMenu.items(for: f.picture.layout) { [weak self] change in self?.relayoutFigure(at: at, change) }
+        for (k, item) in (items + [.separator()]).enumerated() { menu.insertItem(item, at: k) }
+        return menu
     }
 
     /// A grey bar beside each block quote line (lines carrying `WritingStyle.quote`).
@@ -8987,6 +10797,78 @@ final class WritingTextView: NoteNSTextView {
             guard !box.isNull else { return }
             let bar = NSRect(x: origin.x + WritingStyle.quoteIndent - 14, y: origin.y + box.minY + 1, width: 3, height: max(1, box.height - 2))
             NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+        }
+        drawFigures(in: chars, lm: lm, ts: ts, origin: origin)
+        drawFigureRefs(in: chars, lm: lm, ts: ts, origin: origin)
+    }
+
+    /// 2.32: after each figure reference (@fig:name), its number as Preview prints it, "Fig. 6", in grey; "Fig. ?" in orange
+    /// when the paper has no such figure. The space is kept by the kerning `WritingStyle.apply` puts on its last letter.
+    private func drawFigureRefs(in chars: NSRange, lm: NSLayoutManager, ts: NSTextStorage, origin: NSPoint) {
+        var refs: [(String, NSRange)] = []
+        ts.enumerateAttribute(WritingStyle.figureRef, in: chars, options: []) { value, range, _ in
+            if let name = value as? String, range.length > 0 { refs.append((name, range)) }
+        }
+        guard !refs.isEmpty else { return }
+        let list = Writing.shared.figureList
+        let all = ts.string as NSString
+        for (name, range) in refs {
+            let lastChar = NSMaxRange(range) - 1
+            let g = lm.glyphIndexForCharacter(at: lastChar)
+            guard g < lm.numberOfGlyphs else { continue }
+            let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+            let loc = lm.location(forGlyphAt: g)
+            let font = ts.attribute(.font, at: lastChar, effectiveRange: nil) as? NSFont ?? WritingStyle.body
+            let w = (all.substring(with: NSRange(location: lastChar, length: 1)) as NSString).size(withAttributes: [.font: font]).width
+            let n = list.first { $0.name == name }?.number
+            let attrs: [NSAttributedString.Key: Any] = [.font: WritingStyle.figureRefFont,
+                                                        .foregroundColor: n == nil ? NSColor.systemOrange : NSColor.tertiaryLabelColor]
+            let label = (n.map { "Fig. \($0)" } ?? "Fig. ?") as NSString
+            let x = origin.x + frag.minX + loc.x + w + 4
+            let y = origin.y + frag.minY + loc.y - WritingStyle.figureRefFont.ascender
+            label.draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
+        }
+    }
+
+    /// A pale band behind each picture (orange if its file is missing) and, in the paper, "Fig. N" in the margin
+    /// when there's room: N counts the pictures from the top, as LaTeX numbers them.
+    private func drawFigures(in shown: NSRange, lm: NSLayoutManager, ts: NSTextStorage, origin: NSPoint) {
+        // whole paragraphs, so a picture half above the top is counted once
+        let chars = (ts.string as NSString).paragraphRange(for: shown)
+        let numbered = Writing.shared.paperEditor === self
+        // banners are numbered first (the template sets them under the title), then the rest in order
+        let all = ts.string as NSString
+        func isBanner(_ r: NSRange) -> Bool { PaperTeX.pictures(in: all.substring(with: r)).first?.layout.place == .banner }
+        var banners = 0, bannersBefore = 0, othersBefore = 0
+        if numbered {
+            ts.enumerateAttribute(WritingStyle.figure, in: NSRange(location: 0, length: ts.length), options: []) { v, r, _ in
+                guard v != nil else { return }
+                let b = isBanner(r)
+                if b { banners += 1 }
+                if r.location < chars.location { if b { bannersBefore += 1 } else { othersBefore += 1 } }
+            }
+        }
+        let label: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]
+        ts.enumerateAttribute(WritingStyle.figure, in: chars, options: []) { value, range, _ in
+            guard let kind = value as? Int else { return }
+            var number = 0
+            if numbered {
+                if isBanner(range) { bannersBefore += 1; number = bannersBefore } else { othersBefore += 1; number = banners + othersBefore }
+            }
+            let g = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            var box = NSRect.null
+            lm.enumerateLineFragments(forGlyphRange: g) { line, _, _, _, _ in box = box.union(line) }
+            guard !box.isNull else { return }
+            let band = NSRect(x: origin.x + box.minX - 8, y: origin.y + box.minY, width: box.width + 16, height: box.height)
+            (kind == 2 ? NSColor.systemOrange.withAlphaComponent(0.08) : NSColor.labelColor.withAlphaComponent(0.045)).setFill()
+            NSBezierPath(roundedRect: band, xRadius: 5, yRadius: 5).fill()
+            guard numbered else { return }
+            var attrs = label
+            attrs[.foregroundColor] = kind == 2 ? NSColor.systemOrange : NSColor.tertiaryLabelColor
+            let text = "Fig. \(number)" as NSString
+            let size = text.size(withAttributes: attrs)
+            guard band.minX - 10 - size.width >= 4 else { return }
+            text.draw(at: NSPoint(x: band.minX - 10 - size.width, y: origin.y + box.minY + 5), withAttributes: attrs)
         }
     }
 
@@ -9071,6 +10953,8 @@ struct WritingEditor: NSViewRepresentable {
     let path: String
     /// the paper (top) or its parking lot (bottom)
     var pane: WritingPane = .paper
+    /// 2.28: under the PDF in Reading (narrower sides)
+    var compact = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -9092,6 +10976,7 @@ struct WritingEditor: NSViewRepresentable {
         tv.textContainer?.widthTracksTextView = true
         tv.isRichText = false
         tv.importsGraphics = false
+        tv.updateDragTypeRegistration()                    // 2.29: picture files and images can be dropped in
         tv.allowsUndo = true
         tv.drawsBackground = true
         tv.backgroundColor = .textBackgroundColor
@@ -9104,14 +10989,20 @@ struct WritingEditor: NSViewRepresentable {
         tv.typingAttributes = WritingStyle.base
         tv.layoutManager?.allowsNonContiguousLayout = true
         tv.citeMode = true
-        tv.papers = { Library.shared.linkablePapers($0) }
+        // 2.32: @fig: lists the paper's figures; anything else after @, the papers to cite
+        tv.papers = { q in
+            q.lowercased().hasPrefix("fig:") ? Writing.shared.figureChoices(String(q.dropFirst(4))) : Library.shared.linkablePapers(q)
+        }
         tv.onLink = { t in
             switch t {
             case .paper(let key, let page): Writing.shared.openPaper(key, page: page)
             }
         }
         let side = pane
+        tv.pane = side
+        Writing.shared.watchFindKey()
         if side == .lot { tv.topInset = 14 }
+        if compact { tv.minSide = 12; tv.topInset = 10 }
         tv.onFocus = { on in if on { Writing.shared.lastPane = side } }
         tv.delegate = context.coordinator
         tv.textStorage?.delegate = context.coordinator
@@ -9254,6 +11145,10 @@ struct WritingView: View {
         .navigationTitle(w.currentTitle ?? "Writing")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
+                Button { Library.shared.openReadme(writing: true) } label: { Label("How to Write", systemImage: "questionmark.circle") }
+                    .help("How to write a paper here: an example paper, citations and figures (⌘?)")
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button { w.newNote() } label: { Label("New Paper", systemImage: "square.and.pencil") }
                     .help("New paper, in a folder of its own with a Figures folder (⌘N)")
             }
@@ -9291,6 +11186,7 @@ struct WritingView: View {
             .contextMenu(forSelectionType: String.self) { ids in
                 if let p = ids.first {
                     Button("Rename…") { w.rename(p) }
+                    Button("Duplicate…") { w.duplicate(p) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
                     Divider()
                     Button("Move to Trash") { w.trash(p) }
@@ -9569,7 +11465,7 @@ class NoteNSTextView: NSTextView, NSTableViewDataSource, NSTableViewDelegate {
                 }
                 return NSRange(location: i - 1, length: sel.location - (i - 1))
             }
-            guard let u = Unicode.Scalar(c), CharacterSet.alphanumerics.contains(u) || u == "-" || u == "_" else { return nil }
+            guard let u = Unicode.Scalar(c), CharacterSet.alphanumerics.contains(u) || u == "-" || u == "_" || u == ":" else { return nil }
             i -= 1
         }
         return nil
@@ -9662,7 +11558,9 @@ class NoteNSTextView: NSTextView, NSTableViewDataSource, NSTableViewDelegate {
         let choice = shown[row].key
         closeList()
         guard let w = atWord else { return }
-        let link = citeMode ? WritingMarkup.citation(choice, in: string, at: w.location) : "[[@\(choice)]]"
+        // 2.32: a figure (from @fig:) goes in as @fig:name, without brackets
+        let link = choice.hasPrefix("fig:") ? "@" + choice
+            : citeMode ? WritingMarkup.citation(choice, in: string, at: w.location) : "[[@\(choice)]]"
         if shouldChangeText(in: w, replacementString: link) {
             replaceCharacters(in: w, with: link)
             didChangeText()

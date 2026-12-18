@@ -58,6 +58,7 @@ What PDF Search does, step by step. (To install it, see the [TL;DR in the README
 - Quotation marks come out curly as you type; **Format ▸ Make Quotation Marks Curly** (⌥⌘') fixes straight ones. **Format ▸ Writing Font** changes the font.
 - Go to Reading and back and both halves are where you left them.
 - **Preview** in the toolbar (⌘3) shows the paper beside you as it will print, in a conference template from `Writing/Templates` (one folder per template; a .zip dropped there is unpacked). It updates each time the paper saves. Write the title as the first heading, then headings called Abstract and Keywords; every other heading is a section, and `[@key]` citations make the reference list. The line under it gives the page count. Needs MacTeX or Tectonic (`brew install tectonic`).
+- **Figures:** drag a picture into the paper; it's copied into the paper's Figures folder and placed as `![Caption](Figures/name.png)`. Right-click it for one or both columns, top or bottom of a page, a banner on page 1, a width, **Previous Page / Next Page**, or **Pin to Page** (`{page=4}`: printed on page 4 whatever else moves; `.bottom`, `.right`). If a figure can't go where it's asked, the line under Preview says why, in orange. Type `@fig:` to refer to a figure by its number.
 
 ---
 

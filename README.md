@@ -56,7 +56,10 @@ A small, native Mac app for reading, citing and writing about research PDFs: ful
 - **Back to what you were reading.** **Search in ▸ Recently Viewed** (⇧⌘R) lists the papers you've had open, newest first, and opens each at the page you left. **View ▸ Back** (⌘[) and **Forward** (⌘]) move between papers like a browser.
 - **Your draft's references.** In Writing, the **References** column beside the draft lists every paper it cites with `[@key]`, most cited first, with how often; click one to open it. A key that isn't in `library.bib` shows in orange. Back in Reading, **Search in ▸ Cited in “your draft”** (⇧⌘B) lists those papers, and typing searches just them. Papers you mean to use can go under a `## To Use` heading at the end of the draft.
 - **See the paper as it will print.** **Preview** in the Writing toolbar (⌘3) shows your paper beside you, typeset in a conference template (for example NIME or another ACM-style `acmart` template), and updates it each time the paper saves, keeping your place. Put a template's folder (or its .zip) in `Writing/Templates`. The first heading is the title, headings called Abstract and Keywords fill those parts, the other headings are sections, and `[@key]` citations become its references. It needs a typesetter: MacTeX if you have it, otherwise `brew install tectonic`. Pictures and tables aren't shown yet.
-- **Papers with figures.** **File ▸ New Paper** (⌘N) makes a folder for each paper with a Figures folder in it. Drop pictures on the **Figures** column beside the draft and double-click one to place it with a caption; Preview typesets it as a figure.
+- **Papers with figures.** **File ▸ New Paper** (⌘N) makes a folder for each paper with a Figures folder in it. Drag a picture straight into the paper (from the Finder, a web page or a screenshot) and it's copied into Figures and placed with a caption; Preview typesets it as a figure.
+- **Figures where you want them.** Right-click a picture (or type settings after it, Pandoc style) to put it across both columns, at the top or bottom of a page, in the text, or as a banner under the title on page 1 (`{.wide}`, `{.bottom}`, `{.banner}`, `{width=70%}`). **Pin to Page** (`{page=4}`, with `.bottom` or `.right` if wanted) prints it on that page whatever else moves; **Previous Page / Next Page** move it a page from where LaTeX put it. Its line stays where you wrote it, and it keeps its number. Type `@fig:` in a sentence to refer to a figure: it prints as "Figure 6" and stays right when figures move.
+- **Notes for your paper while reading.** ⌘4 opens the paper's parking lot under the PDF; ⌥⌘C (Cite This Page) adds `[@key, p. 66]` for the printed page you're on.
+- **Keep a long version.** Right-click a paper ▸ Duplicate… (⇧⌘S) copies it, figures and all, before you cut.
 - **Simple toolbar.** **Reading | Writing** in the middle; **Copy Citation**, **Notes** and **•••** while reading, plus ‹ › while searching. A **README** link under the results (or Help ▸ PDF Search README, ⌘?) explains the workflow on one page. Drag the dividers to resize the results and notes columns.
 - **Big PDFs stay quick.** Highlights are saved in the background, so a 300-page book doesn't stop the window while it's written.
 
@@ -130,6 +133,9 @@ PDF Search indexes `~/Papers` automatically. Each folder inside it can be search
 | ⌘0 | zoom to fit |
 | ⌘1 / ⌘2 | Reading / Writing |
 | ⌘3 | the Preview beside your paper in Writing (on or off) |
+| ⌘4 | the parking lot (under the paper in Writing, under the PDF in Reading) |
+| ⌥⌘C | Cite This Page: `[@key, p. N]` into the parking lot |
+| ⇧⌘S | Duplicate Paper… |
 | ⌘N | a new note in Writing |
 | ⌘B / ⌘I | bold / italic in Writing |
 | ⌘' | block quote in Writing (on or off) |
