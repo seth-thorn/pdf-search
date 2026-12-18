@@ -6176,6 +6176,18 @@ enum SelfTest {
                 let far = PaperTeX.pinNotes([PaperTeX.Pin(name: "c", number: 3, page: 9, wide: false, asked: true)], report: rep, pages: 5)
                 print("SELFTEST figure pins: \(pl.page ?? 0) \(pl.right) \(pl.place.rawValue) \(pl.settings) \(bad.unknown) | \(pp.pins.map { "\($0.name) \($0.page) \($0.number ?? 0)" }) \(order) \(doc.contains("\\AddToHook{shipout/after}")) \(doc.contains("\\setcounter{figure}{0}\\caption{A.}")) | \(notes.joined(separator: " / ")) | \(far.joined(separator: " / ")) (expect 4 true bottom {.bottom page=4 .right width=50%} [\"page=0\", \"page=x\"] | [\"b 3 2\", \"c 2 3\"] true true true | Figure 3 is pinned to page 2 but is on page 4: there wasn't room for it there | Figure 3 is pinned to page 9, but the paper has 5 pages: it's at the end, on page 4)")
             }
+            // 2.35.1: figures numbered in the order they print: wide at the top, left column, right column, wide at the bottom,
+            // page by page; banners first; the editor's list takes those numbers only when they cover all its figures
+            do {
+                let aux = "\\pdfsearchmid{20000000}{26000000}\n\\pdfsearchfig{a}{c}{5}{5000000}{40000000}\n\\pdfsearchfig{b}{c}{5}{30000000}{45000000}\n\\pdfsearchfig{c}{w}{5}{5000000}{48000000}\n\\pdfsearchfig{d}{w}{5}{5000000}{9000000}\n\\pdfsearchfig{e}{c}{4}{30000000}{10000000}\n\\pdfsearchfig{f}{c}{5}{5000000}{20000000}\n"
+                let order = PaperTeX.printNumbers(PaperTeX.pageReport(aux: aux), banners: 1).sorted { $0.value < $1.value }.map { "\($0.key)\($0.value)" }
+                let paper = "# T\n\n![Top.](Figures/top.png){.banner}\n\nOne.\n\n![A.](Figures/a.png)\n\n![B.](Figures/b.png)\n"
+                let used = PaperTeX.figureList(paper, printed: ["top": 1, "a": 3, "b": 2]).map { "\($0.name)\($0.number)" }
+                let stale = PaperTeX.figureList(paper, printed: ["top": 1, "a": 3]).map { "\($0.name)\($0.number)" }
+                let tex = PaperTeX.parts(paper, marks: PaperTeX.Marks(numbers: ["a": 3, "b": 2])).body
+                let flat = PaperTeX.printNumbers(PaperTeX.pageReport(aux: "\\pdfsearchfig{x}{c}{3}{0}{0}\n\\pdfsearchfig{y}{c}{2}{0}{0}\n\\pdfsearchfig{z}{c}{3}{0}{0}\n\\newlabel{fig:x}{{2}{3}{X.}{a}{}}\n\\newlabel{fig:y}{{3}{2}{Y.}{a}{}}\n\\newlabel{fig:z}{{1}{3}{Z.}{a}{}}\n"), banners: 0).sorted { $0.value < $1.value }.map { "\($0.key)\($0.value)" }
+                print("SELFTEST figure order: \(order) \(flat) | \(used) \(stale) | \(tex.contains("\\pdfsearchwhere{a}{c}")) \(tex.contains("\\setcounter{figure}{2}\\caption{A.}")) (expect [\"e2\", \"c3\", \"a4\", \"f5\", \"b6\", \"d7\"] [\"y1\", \"z2\", \"x3\"] | [\"top1\", \"b2\", \"a3\"] [\"top1\", \"a2\", \"b3\"] | true true)")
+            }
             // 2.31: Duplicate Paper: a paper in its own folder is copied with its folder, its file renamed; the original stays;
             // a name that's taken copies nothing; a loose note is copied beside itself
             do {
@@ -7345,6 +7357,8 @@ final class PaperPreview: ObservableObject {
     @Published private(set) var problem: String?
     /// 2.33: a figure that couldn't go a page earlier or later, said plainly
     @Published private(set) var note: String?
+    /// 2.35.1: each captioned figure's number as printed in the PDF showing (name → number); the editor shows these
+    @Published private(set) var printed: [String: Int] = [:]
     @Published private(set) var templates: [PaperTemplate] = []
     @Published private(set) var templateName = ""
     @Published var chosen = UserDefaults.standard.string(forKey: "previewTemplate") ?? "" {
@@ -7384,7 +7398,7 @@ final class PaperPreview: ObservableObject {
             let list = PaperPreview.findTemplates()
             let t = list.first { $0.name == wanted } ?? list.first
             let r = t.map { PaperPreview.typeset(paper: paper, template: $0, paperDir: dir) }
-                ?? (nil, "No template yet. Put a conference template (a folder or .zip with its .tex and .cls files) in \(PaperPreview.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).", nil)
+                ?? (nil, "No template yet. Put a conference template (a folder or .zip with its .tex and .cls files) in \(PaperPreview.folder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).", nil, [:])
             let doc = r.pdf.flatMap { PDFDocument(data: $0) }
             DispatchQueue.main.async {
                 if list != self.templates { self.templates = list }
@@ -7395,9 +7409,13 @@ final class PaperPreview: ObservableObject {
                     self.pages = doc.pageCount
                     self.problem = nil
                     self.note = r.note
+                    if self.printed != r.numbers {
+                        self.printed = r.numbers
+                        Writing.shared.paperEditor?.needsDisplay = true
+                    }
                     self.last = stamp
                 } else {
-                    if self.pdfPath != path { self.pdf = nil; self.pdfPath = path; self.pages = 0 }
+                    if self.pdfPath != path { self.pdf = nil; self.pdfPath = path; self.pages = 0; self.printed = [:] }
                     self.problem = r.problem ?? "Couldn't typeset the paper."
                     self.last = nil
                 }
@@ -7503,16 +7521,17 @@ final class PaperPreview: ObservableObject {
     /// `paperDir` is the paper's folder, where its pictures' paths start (Figures/…).
     /// 2.33: typesets with each paragraph's page reported; when a figure has {.previous} or {.next}, typesets again with
     /// that figure put before the paragraph on the page it should go on. `note` says which couldn't move.
-    static func typeset(paper: String, template: PaperTemplate, paperDir: String?, in work: String = workFolder) -> (pdf: Data?, problem: String?, note: String?) {
+    /// 2.35.1: `numbers`: each captioned figure's number as printed (name → number), figures numbered in the order they print.
+    static func typeset(paper: String, template: PaperTemplate, paperDir: String?, in work: String = workFolder) -> (pdf: Data?, problem: String?, note: String?, numbers: [String: Int]) {
         guard let engine = Engine.find() else {
-            return (nil, "To show the paper as it will print, PDF Search needs a typesetter. In Terminal, run “brew install tectonic”.", nil)
+            return (nil, "To show the paper as it will print, PDF Search needs a typesetter. In Terminal, run “brew install tectonic”.", nil, [:])
         }
         let fm = FileManager.default
         do { try fm.createDirectory(atPath: work, withIntermediateDirectories: true) } catch {
-            return (nil, "Couldn't make the folder \(work): \(error.localizedDescription)", nil)
+            return (nil, "Couldn't make the folder \(work): \(error.localizedDescription)", nil, [:])
         }
         guard let tpl = (try? String(contentsOfFile: template.tex, encoding: .utf8)) ?? (try? String(contentsOfFile: template.tex, encoding: .isoLatin1)) else {
-            return (nil, "Couldn't read the template \(template.tex)", nil)
+            return (nil, "Couldn't read the template \(template.tex)", nil, [:])
         }
         // the template's own files (its .cls, .bst, .sty …), then library.bib
         let skip: Set<String> = ["tex", "pdf", "docx", "doc", "md", "txt", "zip", "log", "aux"]
@@ -7526,29 +7545,66 @@ final class PaperPreview: ObservableObject {
         copyIfChanged(Paths.libraryBib, to: work + "/library.bib")
         let figure: (String) -> String? = { picture($0, paperDir: paperDir, work: work) }
         func aux() -> PaperTeX.PageReport {
-            let a = (try? String(contentsOfFile: work + "/paper.aux", encoding: .utf8)) ?? (try? String(contentsOfFile: work + "/paper.aux", encoding: .isoLatin1)) ?? ""
-            return PaperTeX.pageReport(aux: a)
+            func read(_ f: String) -> String {
+                (try? String(contentsOfFile: work + "/" + f, encoding: .utf8)) ?? (try? String(contentsOfFile: work + "/" + f, encoding: .isoLatin1)) ?? ""
+            }
+            // 2.35.2: where figures printed is in paper.pos
+            return PaperTeX.pageReport(aux: read("paper.aux") + "\n" + read("paper.pos"))
         }
-        let first = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: PaperTeX.Marks(), figure: figure), engine: engine, work: work)
-        guard first.pdf != nil else { return (nil, first.problem, nil) }
+        var marks = PaperTeX.Marks()
+        var first = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: marks, figure: figure), engine: engine, work: work)
+        var placeNote: String?
+        if first.pdf == nil {
+            // 2.35.2: an old paper.aux can stop it: again without it; then, if noting where figures print is what stops it,
+            // without that (figures numbered as written)
+            try? FileManager.default.removeItem(atPath: work + "/paper.aux")
+            let again = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: marks, figure: figure), engine: engine, work: work)
+            if again.pdf != nil {
+                first = again
+            } else {
+                marks.places = false
+                try? FileManager.default.removeItem(atPath: work + "/paper.aux")
+                let plain = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: marks, figure: figure), engine: engine, work: work)
+                guard plain.pdf != nil else { return (nil, first.problem, nil, [:]) }
+                placeNote = "Figures are numbered in the order they're written: PDF Search couldn't see where they printed (" + (first.problem ?? "the typesetter stopped") + ")"
+                first = plain
+            }
+        }
         func pageCount(_ d: Data?) -> Int { d.flatMap { PDFDocument(data: $0) }?.pageCount ?? 0 }
         let firstParts = PaperTeX.parts(paper, marks: PaperTeX.Marks())
-        let shifts = firstParts.shifted
-        let before = aux()
+        let banners = PaperTeX.pictures(in: paper).filter { $0.layout.place == .banner && !$0.caption.trimmingCharacters(in: .whitespaces).isEmpty }.count
+        var pdf = first.pdf
+        var report = aux()
         // 2.35: pinned figures ({page=N}) are where they were asked to be, or say why not
-        let askedNotes = PaperTeX.pinNotes(firstParts.pins, report: before, pages: pageCount(first.pdf))
-        guard !shifts.isEmpty else { return (first.pdf, nil, askedNotes.isEmpty ? nil : askedNotes.joined(separator: ". ")) }
+        var notes = PaperTeX.pinNotes(firstParts.pins, report: report, pages: pageCount(first.pdf))
         // 2.35: each {.previous}/{.next} figure pinned a page before or after where it is now, and typeset again
-        let plan = PaperTeX.moves(shifts, report: before)
-        guard !plan.moves.isEmpty else { return (first.pdf, nil, (askedNotes + plan.notes).joined(separator: ". ")) }
-        let marks = PaperTeX.Marks(pins: plan.moves)
-        let second = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: marks, figure: figure), engine: engine, work: work)
-        guard second.pdf != nil else {
-            return (first.pdf, nil, "Figures not moved a page: " + (second.problem ?? "the second typesetting didn't work"))
+        if !firstParts.shifted.isEmpty {
+            let plan = PaperTeX.moves(firstParts.shifted, report: report)
+            if plan.moves.isEmpty {
+                notes += plan.notes
+            } else {
+                marks.pins = plan.moves
+                let second = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: marks, figure: figure), engine: engine, work: work)
+                guard second.pdf != nil else {
+                    return (first.pdf, nil, "Figures not moved a page: " + (second.problem ?? "the second typesetting didn't work"), PaperTeX.numbersPrinted(report))
+                }
+                pdf = second.pdf
+                report = aux()
+                notes = PaperTeX.pinNotes(PaperTeX.parts(paper, marks: marks).pins, report: report, pages: pageCount(pdf)) + plan.notes
+            }
         }
-        let after = aux()
-        let notes = PaperTeX.pinNotes(PaperTeX.parts(paper, marks: marks).pins, report: after, pages: pageCount(second.pdf)) + plan.notes
-        return (second.pdf, nil, notes.isEmpty ? nil : notes.joined(separator: ". "))
+        // 2.35.1: figures numbered in the order they print; typeset once more if that isn't the order they're numbered in
+        let inPrint = PaperTeX.printNumbers(report, banners: banners)
+        if !inPrint.isEmpty, inPrint.contains(where: { report.figures[$0.key].flatMap { Int($0.number) } != $0.value }) {
+            marks.numbers = inPrint
+            let renumbered = run(PaperTeX.document(paper: paper, template: tpl, bib: "library", marks: marks, figure: figure), engine: engine, work: work)
+            if renumbered.pdf != nil {
+                pdf = renumbered.pdf
+                report = aux()
+            }
+        }
+        if let n = placeNote { notes.append(n) }
+        return (pdf, nil, notes.isEmpty ? nil : notes.joined(separator: ". "), PaperTeX.numbersPrinted(report))
     }
 
     /// One typesetting of `tex` in `work`: the PDF, or why not.
@@ -7559,6 +7615,7 @@ final class PaperPreview: ObservableObject {
             return (nil, "Couldn't write \(texPath): \(error.localizedDescription)")
         }
         try? fm.removeItem(atPath: pdfPath)
+        try? fm.removeItem(atPath: work + "/paper.pos")     // 2.35.2: written again by this typesetting, if at all
         fm.createFile(atPath: outPath, contents: nil)
 
         let p = Process()
@@ -7930,6 +7987,10 @@ enum PaperTeX {
         /// 2.35: figures pinned to a page (name → page) for this typesetting: the .previous/.next ones, at a page
         /// before or after where the first typesetting put them
         var pins: [String: Int] = [:]
+        /// 2.35.1: figures' numbers (name → number) in the order they print, read from the typesetting before
+        var numbers: [String: Int] = [:]
+        /// 2.35.2: write where figures print (paper.pos); off again if the typesetter can't
+        var places = true
     }
 
     // MARK: blocks
@@ -8020,12 +8081,14 @@ enum PaperTeX {
                 var number: Int?
                 if numbered, !f.caption.trimmingCharacters(in: .whitespaces).isEmpty {
                     if f.layout.place == .banner { bannersSoFar += 1; number = bannersSoFar } else { othersSoFar += 1; number = bannerTotal + othersSoFar }
+                    // 2.35.1: the number it has in print, when Preview has worked that out
+                    if f.layout.place != .banner, let n = marks?.numbers[name] { number = n }
                 }
                 // 2.35: pinned: page=N as written, or a page Preview worked out for .previous/.next
                 let asked = f.layout.place == .banner ? nil : f.layout.page
                 let pinPage = asked ?? (inBody && f.layout.place != .banner ? marks?.pins[name] : nil)
                 let tex = figureTeX(caption: f.caption, file: figure(f.path), path: f.path, layout: f.layout, label: name, number: number,
-                                    pin: pinPage, inl: inl)
+                                    pin: pinPage, reportPlace: marks?.places ?? false, inl: inl)
                 if f.layout.place == .banner { p.banners.append(tex); continue }
                 if let pg = pinPage {
                     p.pinned.append(tex)
@@ -8176,6 +8239,9 @@ enum PaperTeX {
         if marks != nil {
             // 2.33: \pdfsearchmark{k} writes "\pdfsearchblock{k}{page}" to paper.aux when its page is printed
             out += "\\makeatletter\\providecommand\\pdfsearchblock[2]{}\\def\\pdfsearchmark#1{\\protected@write\\@auxout{}{\\string\\pdfsearchblock{#1}{\\thepage}}}\\makeatother\n"
+            // 2.35.2: what 2.35.1 wrote to paper.aux, read harmlessly if an old one is still there
+            out += "\\providecommand\\pdfsearchfig[5]{}\\providecommand\\pdfsearchmid[2]{}\n"
+            if marks?.places == true { out += figurePlacesTeX }
         }
         if p.figures > 0 {
             // pictures: graphicx (acmart has it already), and acmart's \Description for templates without it
@@ -8384,15 +8450,33 @@ enum PaperTeX {
         struct Figure: Equatable { let number: String; let page: Int }
         var paragraphs: [Int: Int] = [:]
         var figures: [String: Figure] = [:]
+        /// 2.35.1: where each figure printed: its page, the position of its top left corner (sp from the page's bottom
+        /// left) and whether it's across both columns; `midX`/`midY`: the middle of the text block and of the page
+        struct Place: Equatable { let page: Int; let x: Int; let y: Int; let wide: Bool }
+        var places: [String: Place] = [:]
+        var midX = 0, midY = 0
     }
 
     private static let blockAux = try! NSRegularExpression(pattern: "\\\\pdfsearchblock\\{(\\d+)\\}\\{(\\d+)\\}")
     private static let labelAux = try! NSRegularExpression(pattern: "\\\\newlabel\\{fig:([^{}]+)\\}\\{\\{([^{}]*)\\}\\{(\\d+)\\}")
 
+    private static let placeAux = try! NSRegularExpression(pattern: "\\\\pdfsearchfig\\{([^{}]+)\\}\\{([wc])\\}\\{(\\d+)\\}\\{(-?\\d+)\\}\\{(-?\\d+)\\}")
+    private static let midAux = try! NSRegularExpression(pattern: "\\\\pdfsearchmid\\{(-?\\d+)\\}\\{(-?\\d+)\\}")
+
     static func pageReport(aux: String) -> PageReport {
         var r = PageReport()
         let ns = aux as NSString
         let full = NSRange(location: 0, length: ns.length)
+        // 2.35.1: where figures printed
+        for m in placeAux.matches(in: aux, range: full) {
+            if let pg = Int(ns.substring(with: m.range(at: 3))), let x = Int(ns.substring(with: m.range(at: 4))), let y = Int(ns.substring(with: m.range(at: 5))) {
+                r.places[ns.substring(with: m.range(at: 1))] = .init(page: pg, x: x, y: y, wide: ns.substring(with: m.range(at: 2)) == "w")
+            }
+        }
+        if let m = midAux.firstMatch(in: aux, range: full) {
+            r.midX = Int(ns.substring(with: m.range(at: 1))) ?? 0
+            r.midY = Int(ns.substring(with: m.range(at: 2))) ?? 0
+        }
         for m in blockAux.matches(in: aux, range: full) {
             if let k = Int(ns.substring(with: m.range(at: 1))), let pg = Int(ns.substring(with: m.range(at: 2))), r.paragraphs[k] == nil { r.paragraphs[k] = pg }
         }
@@ -8419,6 +8503,58 @@ enum PaperTeX {
             out[s.name] = target
         }
         return (out, notes)
+    }
+
+    // MARK: figures numbered in the order they print (2.35.1)
+
+    /// With marks, each captioned figure (not a banner) starts with \pdfsearchwhere{name}{w or c}, which writes
+    /// \pdfsearchfig{name}{w|c}{page}{x}{y} to paper.pos (its own file, never paper.aux, so nothing in it can stop the
+    /// next typesetting) when its page is printed (x, y: where its top left corner is, from \pdfsavepos; 0 where the
+    /// typesetter has no such thing); \pdfsearchmid gives the middle of the text block across and of the page up and down.
+    static let figurePlacesTeX = #"""
+\makeatletter
+\newwrite\pdfs@pos
+\immediate\openout\pdfs@pos=\jobname.pos
+\ifdefined\pdfsavepos\else\ifdefined\savepos\let\pdfsavepos\savepos\fi\fi
+\ifdefined\pdflastxpos\def\pdfs@x{\the\pdflastxpos}\else\ifdefined\lastxpos\def\pdfs@x{\the\lastxpos}\else\def\pdfs@x{0}\fi\fi
+\ifdefined\pdflastypos\def\pdfs@y{\the\pdflastypos}\else\ifdefined\lastypos\def\pdfs@y{\the\lastypos}\else\def\pdfs@y{0}\fi\fi
+\ifdefined\pdfsavepos\let\pdfs@savepos\pdfsavepos\else\let\pdfs@savepos\relax\fi
+\def\pdfsearchwhere#1#2{\pdfs@savepos\protected@write\pdfs@pos{}{\string\pdfsearchfig{#1}{#2}{\thepage}{\noexpand\pdfs@x}{\noexpand\pdfs@y}}}
+\AtBeginDocument{\immediate\write\pdfs@pos{\string\pdfsearchmid{\number\dimexpr 1in+\hoffset+\oddsidemargin+0.5\textwidth\relax}{\number\dimexpr 0.5\paperheight\relax}}}
+\makeatother
+
+"""#
+
+    /// Each figure's number in reading order: page by page; on a page, figures across both columns at the top first,
+    /// then the left column, then the right column (each from the top down), then figures across both columns at
+    /// the bottom. Banners keep 1…`banners`. Empty if the typesetter didn't say where figures went.
+    static func printNumbers(_ r: PageReport, banners: Int) -> [String: Int] {
+        guard !r.places.isEmpty else { return [:] }
+        // 2.35.2: a typesetter that can't say where on the page: page by page, and as numbered now within a page
+        let located = r.places.values.contains(where: { $0.x != 0 || $0.y != 0 })
+        func group(_ p: PageReport.Place) -> Int {
+            if p.wide { return p.y > r.midY ? 0 : 3 }
+            return p.x > r.midX ? 2 : 1
+        }
+        func now(_ k: String) -> Int { r.figures[k].flatMap { Int($0.number) } ?? Int.max }
+        let order = r.places.sorted { a, b in
+            let (p, q) = (a.value, b.value)
+            if p.page != q.page { return p.page < q.page }
+            if !located { return now(a.key) != now(b.key) ? now(a.key) < now(b.key) : a.key < b.key }
+            if group(p) != group(q) { return group(p) < group(q) }
+            if p.y != q.y { return p.y > q.y }
+            return a.key < b.key
+        }
+        var out: [String: Int] = [:]
+        for (k, e) in order.enumerated() { out[e.key] = banners + k + 1 }
+        return out
+    }
+
+    /// The numbers figures printed with (from their labels), for the figures in `numbers`.
+    static func numbersPrinted(_ r: PageReport) -> [String: Int] {
+        var out: [String: Int] = [:]
+        for (name, f) in r.figures { if let n = Int(f.number) { out[name] = n } }
+        return out
     }
 
     // MARK: pinned figures (2.35): {page=N}
@@ -8544,16 +8680,25 @@ enum PaperTeX {
 
     /// The paper's figures in the order LaTeX numbers them: banners first (the template sets them under the title),
     /// then the rest as written. Pictures inside <!-- comments --> aren't figures.
-    static func figureList(_ paper: String) -> [FigureEntry] {
+    /// 2.35.1: `printed` (name → number, from Preview) gives the numbers figures print with, used when it covers
+    /// exactly the paper's figures other than banners (so a stale one, from before a figure was added, isn't mixed in).
+    static func figureList(_ paper: String, printed: [String: Int] = [:]) -> [FigureEntry] {
         let full = NSRange(location: 0, length: (paper as NSString).length)
         let hidden = comment.matches(in: paper, range: full).map { $0.range }
         let found = pictures(in: paper).filter { p in !hidden.contains { NSLocationInRange(p.range.location, $0) } }
         var used: [String: Int] = [:]
         let names = found.map { nextFigureName($0, &used) }
         let order = found.indices.filter { found[$0].layout.place == .banner } + found.indices.filter { found[$0].layout.place != .banner }
-        return order.enumerated().map { k, i in
+        let list = order.enumerated().map { k, i in
             FigureEntry(name: names[i], number: k + 1, caption: found[i].caption, path: found[i].path, range: found[i].range)
         }
+        let others = Set(found.indices.filter { found[$0].layout.place != .banner }.map { names[$0] })
+        let banners = Set(found.indices.filter { found[$0].layout.place == .banner }.map { names[$0] })
+        guard !printed.isEmpty, Set(printed.keys).subtracting(banners) == others else { return list }
+        return list.map { e in
+            guard let n = printed[e.name] else { return e }
+            return FigureEntry(name: e.name, number: n, caption: e.caption, path: e.path, range: e.range)
+        }.sorted { $0.number < $1.number }
     }
 
     /// "@fig:name" in the text (also @Fig:), as Pandoc's crossref writes it; group 1 is the name.
@@ -8575,7 +8720,7 @@ enum PaperTeX {
     /// file isn't there.
     /// 2.35: `pin`: the page it's pinned to; it's then a `pdfsearchpinned` (see `pinsTeX`), held back until that page.
     private static func figureTeX(caption: String, file: String?, path: String, layout: Layout, label: String = "", number: Int? = nil,
-                                  pin: Int? = nil, inl: (String) -> String) -> String {
+                                  pin: Int? = nil, reportPlace: Bool = false, inl: (String) -> String) -> String {
         let banner = layout.place == .banner
         let pinned = pin != nil && !banner
         let env = pinned ? "pdfsearchpinned" : banner ? "teaserfigure" : layout.wide ? "figure*" : "figure"
@@ -8588,6 +8733,10 @@ enum PaperTeX {
             out = "\\begin{pdfsearchpinned}{\(pg)}{\(layout.place == .bottom ? "b" : "t")}{\(column)}{\(label.isEmpty ? "figure" : label)}\n\\centering\n"
         } else {
             out = "\\begin{\(env)}" + (banner ? "" : "[\(layout.placement)]") + "\n\\centering\n"
+        }
+        // 2.35.1: with marks, where it prints (page, and its place on the page) goes to paper.aux, so it can be numbered in print order
+        if reportPlace, !banner, !label.isEmpty, !caption.trimmingCharacters(in: .whitespaces).isEmpty {
+            out += "\\pdfsearchwhere{\(label)}{\(layout.wide ? "w" : "c")}\n"
         }
         if let f = file {
             out += "\\includegraphics[width=\(width),height=0.4\\textheight,keepaspectratio]{\(f)}\n"
@@ -8794,7 +8943,12 @@ extension Writing {
 
     /// 2.32: the open paper's figures, numbered as Preview numbers them (for @fig: references).
     var figureList: [PaperTeX.FigureEntry] {
-        if figureCache.text != paperText { figureCache = (paperText, PaperTeX.figureList(paperText)) }
+        // 2.35.1: with the numbers the figures print with, once Preview has typeset this paper
+        let pv = PaperPreview.shared
+        let printed = pv.pdfPath == current ? pv.printed : [:]
+        if figureCache.text != paperText || figureCache.printed != printed {
+            figureCache = (paperText, printed, PaperTeX.figureList(paperText, printed: printed))
+        }
         return figureCache.list
     }
 
@@ -9206,8 +9360,16 @@ final class FigureShelf: ObservableObject {
 
     /// Which figure number each picture is in the paper (by file name, in the order they appear;
     /// banners first, since the template sets them under the title, before any other figure).
-    static func numbers(in paper: String) -> [String: Int] {
+    /// 2.35.1: `list` (Writing.figureList) gives the numbers figures print with, when Preview has them.
+    static func numbers(in paper: String, list: [PaperTeX.FigureEntry] = []) -> [String: Int] {
         var out: [String: Int] = [:]
+        if !list.isEmpty {
+            for e in list.sorted(by: { $0.number < $1.number }) {
+                let k = (e.path as NSString).lastPathComponent.lowercased()
+                if out[k] == nil { out[k] = e.number }
+            }
+            return out
+        }
         let found = paper.components(separatedBy: "\n").filter { $0.contains("![") }.flatMap { PaperTeX.pictures(in: $0) }
         for p in found.filter({ $0.layout.place == .banner }) + found.filter({ $0.layout.place != .banner }) {
             let k = (p.path as NSString).lastPathComponent.lowercased()
@@ -9250,12 +9412,14 @@ struct SideColumn: View {
 struct FiguresColumn: View {
     @ObservedObject private var w = Writing.shared
     @ObservedObject private var shelf = FigureShelf.shared
+    /// 2.35.1: so the numbers change when Preview has the printed ones
+    @ObservedObject private var preview = PaperPreview.shared
     @State private var targeted = false
 
     var body: some View {
         VStack(spacing: 0) {
             if let folder = w.figuresFolder {
-                let numbers = FigureShelf.numbers(in: w.paperText)
+                let numbers = FigureShelf.numbers(in: w.paperText, list: w.figureList)
                 let layouts = FigureShelf.layouts(in: w.paperText)
                 let sorted = shelf.items.sorted { a, b in
                     let x = numbers[a.name.lowercased()], y = numbers[b.name.lowercased()]
@@ -9891,7 +10055,7 @@ final class Writing: ObservableObject {
     private var selections: [String: [WritingPane: NSRange]] = [:]
     private var cache: [String: (date: Date, folded: String, text: String)] = [:]
     /// 2.32: the open paper's figures, for the text they were worked out from
-    fileprivate var figureCache: (text: String, list: [PaperTeX.FigureEntry]) = ("", [])
+    fileprivate var figureCache: (text: String, printed: [String: Int], list: [PaperTeX.FigureEntry]) = ("", [:], [])
 
     /// Is the parking lot showing (Toolbar ▸ Parking Lot)?
     static var parkingLotShown: Bool { UserDefaults.standard.object(forKey: "showParkingLot") as? Bool ?? true }
@@ -10840,6 +11004,8 @@ final class WritingTextView: NoteNSTextView {
         let all = ts.string as NSString
         func isBanner(_ r: NSRange) -> Bool { PaperTeX.pictures(in: all.substring(with: r)).first?.layout.place == .banner }
         var banners = 0, bannersBefore = 0, othersBefore = 0
+        // 2.35.1: when this is the paper as Writing has it, its figures with the numbers they print with
+        let printedList: [PaperTeX.FigureEntry]? = numbered && ts.string == Writing.shared.paperText ? Writing.shared.figureList : nil
         if numbered {
             ts.enumerateAttribute(WritingStyle.figure, in: NSRange(location: 0, length: ts.length), options: []) { v, r, _ in
                 guard v != nil else { return }
@@ -10854,6 +11020,8 @@ final class WritingTextView: NoteNSTextView {
             var number = 0
             if numbered {
                 if isBanner(range) { bannersBefore += 1; number = bannersBefore } else { othersBefore += 1; number = banners + othersBefore }
+                // 2.35.1: the number it prints with (Writing.figureList has Preview's numbers)
+                if let f = printedList?.first(where: { NSIntersectionRange($0.range, range).length > 0 }) { number = f.number }
             }
             let g = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             var box = NSRect.null
